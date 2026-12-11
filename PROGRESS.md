@@ -126,15 +126,21 @@
 - **文档**：README/PROGRESS/agent prompt 更新到阶段 33-M2F。
 
 ## 当前任务 (In Progress)
-**阶段 33 已收口；后续按新任务单排期**
-- 非 native 跨生态默认策略调整。
-- 活根安装仍不开放；`--root /` 明确拒绝。
-- 仓库候选文件清单（core.files）仍未实现，文件路径依赖只查已安装文件。
-- 真实断电注入（非进程 abort）仍未覆盖。
+**阶段 34：原生基线补齐（glibc 2.44 + Linux 7.1.8）**
+- 补齐 `recipes/glibc.toml` 到 2.44：源码 URL/SHA256、FHS 补丁、configure 与安装步骤；以 `repo/glibc-2.44.xpkg` 的文件清单和 `ldd --version` 验收。
+- 补齐 `recipes/linux.toml` 到 7.1.8：保留 NVMe/ext4/EFI/framebuffer/DRM 配置，模块安装到 `/usr/lib/modules/7.1.8`。
+- 验证 `xrpkg --build` 与 `build-world` 的构建顺序；按需更新 `recipes/system.toml`。
+- 重建 `repo/xrpkg-repo.toml`（v2），覆盖 `repo/` 全部产物，不再保留只索引 8 个包的旧清单。
+- 不动阶段 33 的兼容轨道模型；不开放 `--root /`。
+
+**阶段 33 遗留边界（非本阶段）**
+- 非 native 跨生态默认策略仍关闭。
+- 仓库候选文件清单（core.files）未实现；文件路径依赖只查已安装文件。
+- 真实断电注入、root 下只读盘实机验证未覆盖。
 
 ## 已知差距 (Known Gaps)
-- 配方落后于基线：`recipes/glibc.toml` 仍是 2.39，`recipes/linux.toml` 是 6.7.4；`repo/glibc-2.44.xpkg` 存在，但无法用当前仓库内的配方重建。
-- `repo/xrpkg-repo.toml` 只索引了 `repo/` 的一部分产物（8 个包），与目录内容不同步；在重新生成索引前不要把它当作完整仓库清单。
+- 配方落后于基线：`recipes/glibc.toml` 仍是 2.39，`recipes/linux.toml` 是 6.7.4；`repo/glibc-2.44.xpkg` 存在，但无法用当前仓库内的配方重建（阶段 34 处理中）。
+- `repo/xrpkg-repo.toml` 只索引了 `repo/` 的一部分产物（8 个包），与目录内容不同步；阶段 34 会用 v2 索引重建覆盖。
 - `.deb`/`.rpm` 的绝对符号链接与 `.deb` 硬链接尚未支持；相对符号链接已覆盖。
 - 仓库索引只接受 v2；v1 索引必须重新 sync 才能使用，Arch 条目缺少 `depends_raw`/`provides` 会被拒绝。
 - 非 native 跨生态 soname/文件路径默认关闭，可通过 CLI 开关显式放开；文件路径依赖只查已安装文件清单，仓库候选没有文件清单。

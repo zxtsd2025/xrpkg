@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xrpkg::capability::Version;
+use xrpkg::ecosystem::Ecosystem;
 use xrpkg::solver::SelectedPackage;
 use xrpkg::state::{LocalDb, PackageInstall};
 
@@ -16,11 +17,13 @@ fn selected(name: &str, version_input: &str) -> SelectedPackage {
 
 fn install(name: &str, version_input: &str, files: &[&str]) -> PackageInstall {
     PackageInstall {
+        ecosystem: Ecosystem::Native,
         package: selected(name, version_input),
         version_raw: version_input.to_string(),
         origin: "native".to_string(),
         files: files.iter().map(|file| file.to_string()).collect(),
         hooks: Vec::new(),
+        provides: None,
     }
 }
 
@@ -29,7 +32,7 @@ fn new_database_starts_empty() {
     let db = LocalDb::open(":memory:").unwrap();
 
     assert!(db.list_installed().unwrap().is_empty());
-    assert!(db.list_files("app").unwrap().is_empty());
+    assert!(db.list_files(Ecosystem::Native, "app").unwrap().is_empty());
 }
 
 #[test]
@@ -51,10 +54,13 @@ fn commit_writes_packages_files_and_list_reads_them_sorted() {
     assert_eq!(installed[1].version, Version::parse("2.1").unwrap());
 
     assert_eq!(
-        db.list_files("app").unwrap(),
+        db.list_files(Ecosystem::Native, "app").unwrap(),
         ["bin/app", "share/app/readme.txt"]
     );
-    assert_eq!(db.list_files("libfoo").unwrap(), ["lib/libfoo.so"]);
+    assert_eq!(
+        db.list_files(Ecosystem::Native, "libfoo").unwrap(),
+        ["lib/libfoo.so"]
+    );
 }
 
 #[test]
@@ -69,7 +75,10 @@ fn committing_same_name_replaces_the_file_list() {
     let installed = db.list_installed().unwrap();
     assert_eq!(installed.len(), 1);
     assert_eq!(installed[0].version, Version::parse("2.1").unwrap());
-    assert_eq!(db.list_files("libfoo").unwrap(), ["lib/libfoo-2.1.so"]);
+    assert_eq!(
+        db.list_files(Ecosystem::Native, "libfoo").unwrap(),
+        ["lib/libfoo-2.1.so"]
+    );
 }
 
 fn temporary_db_path() -> PathBuf {
@@ -95,7 +104,10 @@ fn committed_packages_and_files_survive_reopening_the_database() {
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].name, "app");
         assert_eq!(installed[0].version, Version::parse("1.0").unwrap());
-        assert_eq!(db.list_files("app").unwrap(), ["bin/app"]);
+        assert_eq!(
+            db.list_files(Ecosystem::Native, "app").unwrap(),
+            ["bin/app"]
+        );
     }
 
     fs::remove_file(path).unwrap();

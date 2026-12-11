@@ -3,6 +3,7 @@ use std::os::unix::fs::symlink;
 
 use tempfile::TempDir;
 use xrpkg::capability::Version;
+use xrpkg::ecosystem::Ecosystem;
 use xrpkg::solver::SelectedPackage;
 use xrpkg::state::{LocalDb, PackageInstall};
 use xrpkg::uninstall::remove_package;
@@ -10,6 +11,7 @@ use xrpkg::xpkg::Rootfs;
 
 fn install(name: &str, files: &[&str]) -> PackageInstall {
     PackageInstall {
+        ecosystem: Ecosystem::Native,
         package: SelectedPackage {
             name: name.to_string(),
             version: Version::parse("1.0").unwrap(),
@@ -18,6 +20,7 @@ fn install(name: &str, files: &[&str]) -> PackageInstall {
         origin: "native".to_string(),
         files: files.iter().map(|file| file.to_string()).collect(),
         hooks: Vec::new(),
+        provides: None,
     }
 }
 
@@ -64,7 +67,7 @@ fn removes_files_symlinks_and_empty_dirs_but_preserves_shared_paths() {
     ])
     .unwrap();
 
-    let report = remove_package(&mut db, &rootfs, "a", false).unwrap();
+    let report = remove_package(&mut db, &rootfs, Ecosystem::Native, "a", false).unwrap();
 
     assert_eq!(report.removed_files, 5);
     assert_eq!(report.skipped_shared, 1);
@@ -73,14 +76,14 @@ fn removes_files_symlinks_and_empty_dirs_but_preserves_shared_paths() {
     assert!(!rootfs.path().join("usr/share/shared/a.txt").exists());
     assert!(rootfs.path().join("usr/share/shared/b.txt").is_file());
     assert!(rootfs.path().join("usr/share/shared/common.txt").is_file());
-    assert!(!db.package_exists("a").unwrap());
-    assert!(db.package_exists("b").unwrap());
+    assert!(!db.package_exists(Ecosystem::Native, "a").unwrap());
+    assert!(db.package_exists(Ecosystem::Native, "b").unwrap());
 
-    let report = remove_package(&mut db, &rootfs, "b", false).unwrap();
+    let report = remove_package(&mut db, &rootfs, Ecosystem::Native, "b", false).unwrap();
 
     assert_eq!(report.removed_files, 2);
     assert!(!rootfs.path().join("usr/share/shared").exists());
-    assert!(!db.package_exists("b").unwrap());
+    assert!(!db.package_exists(Ecosystem::Native, "b").unwrap());
     assert!(db.list_installed().unwrap().is_empty());
 }
 
@@ -93,11 +96,14 @@ fn stops_before_database_cleanup_when_a_file_cannot_be_removed() {
     let mut db = LocalDb::open(":memory:").unwrap();
     db.commit(&[install("broken", &["protected"])]).unwrap();
 
-    let error = remove_package(&mut db, &rootfs, "broken", false).unwrap_err();
+    let error = remove_package(&mut db, &rootfs, Ecosystem::Native, "broken", false).unwrap_err();
 
     assert!(error.contains("目录"), "{error}");
-    assert!(db.package_exists("broken").unwrap());
-    assert_eq!(db.list_files("broken").unwrap(), ["protected"]);
+    assert!(db.package_exists(Ecosystem::Native, "broken").unwrap());
+    assert_eq!(
+        db.list_files(Ecosystem::Native, "broken").unwrap(),
+        ["protected"]
+    );
     assert!(rootfs.path().join("protected").is_dir());
 }
 
@@ -114,7 +120,7 @@ fn failed_post_remove_restores_files_and_database() {
     });
     db.commit(&[package]).unwrap();
 
-    let error = remove_package(&mut db, &rootfs, "a", false).unwrap_err();
+    let error = remove_package(&mut db, &rootfs, Ecosystem::Native, "a", false).unwrap_err();
 
     assert!(
         error.contains("post_remove") || error.contains("hook"),
@@ -125,8 +131,11 @@ fn failed_post_remove_restores_files_and_database() {
         fs::read(rootfs.path().join("usr/bin/a")).unwrap(),
         b"payload"
     );
-    assert!(db.package_exists("a").unwrap());
-    assert_eq!(db.list_files("a").unwrap(), ["usr/bin/a"]);
+    assert!(db.package_exists(Ecosystem::Native, "a").unwrap());
+    assert_eq!(
+        db.list_files(Ecosystem::Native, "a").unwrap(),
+        ["usr/bin/a"]
+    );
 }
 
 #[test]
@@ -136,9 +145,32 @@ fn refuses_to_drop_database_records_when_rootfs_is_wrong() {
     let mut db = LocalDb::open(":memory:").unwrap();
     db.commit(&[install("ghost", &["usr/bin/ghost"])]).unwrap();
 
-    let error = remove_package(&mut db, &rootfs, "ghost", false).unwrap_err();
+    let error = remove_package(&mut db, &rootfs, Ecosystem::Native, "ghost", false).unwrap_err();
 
     assert!(error.contains("找不到"), "{error}");
-    assert!(db.package_exists("ghost").unwrap());
-    assert_eq!(db.list_files("ghost").unwrap(), ["usr/bin/ghost"]);
+    assert!(db.package_exists(Ecosystem::Native, "ghost").unwrap());
+    assert_eq!(
+        db.list_files(Ecosystem::Native, "ghost").unwrap(),
+        ["usr/bin/ghost"]
+    );
+}
+
+#[test]
+fn shared_file_between_same_name_ecosystems_is_kept() {
+    let temp = TempDir::new().unwrap();
+    let rootfs = Rootfs::prepare(temp.path().join("rootfs")).unwrap();
+    write_file(rootfs.path(), "usr/share/shared.txt", b"shared");
+    let mut db = LocalDb::open(":memory:").unwrap();
+    let native = install("same", &["usr/share/shared.txt"]);
+    let mut arch = install("same", &["usr/share/shared.txt"]);
+    arch.ecosystem = Ecosystem::Arch;
+    arch.origin = "arch".to_string();
+    db.commit(&[native, arch]).unwrap();
+
+    remove_package(&mut db, &rootfs, Ecosystem::Native, "same", false).unwrap();
+    assert!(rootfs.path().join("usr/share/shared.txt").is_file());
+    assert!(db.package_exists(Ecosystem::Arch, "same").unwrap());
+
+    remove_package(&mut db, &rootfs, Ecosystem::Arch, "same", false).unwrap();
+    assert!(!rootfs.path().join("usr/share/shared.txt").exists());
 }

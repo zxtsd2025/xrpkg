@@ -12,7 +12,7 @@
 
 The project targets **glibc 2.44** on x86_64. The recipes currently checked in are the LFS 12.1 set (glibc 2.39 / Linux 6.7.4); see [Recipes](#recipes) and `PROGRESS.md` → “已知差距”.
 
-> **Status:** experimental, phase 32. Native/compat install, Arch sync, concurrent downloads, repository signing, build flows, and the phase-32 compatibility publishing changes are covered by tests, but this is not yet a production package manager; a full XFCE/Xorg install on XROS is not yet documented.
+> **Status:** experimental, phase 33-M2F. Native/compat install, Arch sync, concurrent downloads, repository signing, build flows, the phase-32 publishing changes, and the M2B/M2C/M2D/M2E/M2F ecosystem, provides, file-path, version and system-hardening model are covered by tests, but this is not yet a production package manager; a full XFCE/Xorg install on XROS is not yet documented.
 
 ### Highlights
 
@@ -23,7 +23,7 @@ The project targets **glibc 2.44** on x86_64. The recipes currently checked in a
   Capability/version solving with incremental plans and installed-package tracking.
 
 - **SQLite state**  
-  `installed_packages`, `installed_files`, and `installed_hooks` are the source of truth for uninstall and upgrade.
+  `installed_packages`, `installed_files`, `installed_hooks`, and `installed_provides` are keyed by `(ecosystem, name)` and are the source of truth for uninstall and upgrade.
 
 - **ABI guard**  
   Every ELF file is checked against the GLIBC baseline before it is published to the target root.
@@ -63,6 +63,9 @@ The project targets **glibc 2.44** on x86_64. The recipes currently checked in a
 
 - **RPM file capabilities**  
   RPM `%caps` text is parsed into Linux VFS `security.capability` bytes (REVISION_2/3), so files such as `ping` keep their capabilities after a compatibility install.
+
+- **Ecosystem-aware dependency model (M1)**
+  Local `.deb`/`.rpm`/`.pkg.tar.zst` installs use structured requirements, per-ecosystem aliases, and a provides index built from metadata plus ELF `DT_SONAME`; `DT_NEEDED` closures are checked before publishing.
 
 - **Standardized, localized CLI output**  
   Chinese/English is selected from `LC_ALL`/`LC_MESSAGES`/`LANG`; non-UTF-8 terminals automatically fall back to ASCII English. Actions use `::`, `->`, `[ok]`, `warning:`, and `error:`, with aligned tables; colors only appear on a TTY. `--help`, `--version`, and `list` are first-class commands.
@@ -150,7 +153,9 @@ Use `xrpkg list` to inspect installed packages; `xrpkg --help` shows all command
 Remove a package:
 
 ```sh
-xrpkg --remove hello --root /tmp/xrpkg-root --db /tmp/xrpkg-root/local.db
+xrpkg remove hello --root /tmp/xrpkg-root --db /tmp/xrpkg-root/local.db
+# if a native and an Arch package share the name, choose one:
+xrpkg remove hello --origin native --root /tmp/xrpkg-root --db /tmp/xrpkg-root/local.db
 ```
 
 ### Build behavior
@@ -272,9 +277,35 @@ xrpkg install ./package.rpm
 xrpkg install ./package.pkg.tar.zst
 ```
 
-Debian, RPM, and Arch metadata are parsed, dependencies are mapped through `config/deps_map.toml`, and the resulting files and hooks are recorded in the native SQLite database. External packages are not converted into `.xpkg`. The mapping file covers both Debian/RPM dependency names and Arch sonames such as `libz.so` and `libsystemd.so`. Relative symlinks from `.deb`/`.rpm` payloads are installed with the same rootfs-escape validation as native packages; absolute symlink targets are rejected. RPM `%caps` strings are converted to Linux VFS `security.capability` bytes; writing that xattr requires root or `CAP_SETFCAP`, and failure aborts the install instead of silently dropping the capability.
+Debian, RPM, and Arch metadata are parsed, dependencies are resolved through the provides/aliases model (`config/deps_map.toml` now contains only `[*.aliases]`), and the resulting files and hooks are recorded in the native SQLite database. External packages are not converted into `.xpkg`. Legacy `[mappings]` soname entries were removed in M2E; Arch sonames are supplied by package provides. Relative symlinks from `.deb`/`.rpm` payloads are installed with the same rootfs-escape validation as native packages; absolute symlink targets are rejected. RPM `%caps` strings are converted to Linux VFS `security.capability` bytes; writing that xattr requires root or `CAP_SETFCAP`, and failure aborts the install instead of silently dropping the capability.
 
-Use `--no-deps` when the dependency closure is resolved outside xrpkg (for example a hand-assembled Arch closure): it skips only the preflight check, while the ABI guard and transactional publish still run.
+Use `--no-deps` when the dependency closure is resolved outside xrpkg (for example a hand-assembled Arch closure): it skips dependency preflight and the `DT_NEEDED` closure check with a warning, while the ABI guard and transactional publish still run.
+
+### Ecosystem dependency model (M1)
+
+Local compatibility installs use structured capabilities instead of one global dependency map:
+
+- each requirement carries an ecosystem (`native`/`arch`/`deb`/`rpm`/`any`), a kind (package, soname, virtual package, file path, or rich), a version constraint, and Debian-style alternatives;
+- provides come from package metadata and ELF `DT_SONAME`; they are stored in the `installed_provides` table with provider package and (for sonames) file path;
+- aliases live under `[arch.aliases]`, `[deb.aliases]`, and `[rpm.aliases]` in `config/deps_map.toml`; soname keys are rejected because sonames must come from provides;
+- local installs resolve requirements against installed provides, installed package names, aliases, and repository candidates, then validate every `DT_NEEDED` against the target and package provides before publishing;
+- `--no-deps` skips both checks with a warning; the ABI guard still runs.
+
+M1 keeps sonames same-ecosystem, with one M2A exception: a native provider (default `native_baseline = true`) may satisfy another ecosystem's soname; non-native cross-ecosystem substitution is off by default. M1 initially used a minimal comparator (epoch plus numeric dotted upstream, with differing releases failing closed); M2D below replaces it with the three real ecosystem comparators. The old `[mappings]` table was removed in M2E; only `[*.aliases]` are accepted.
+
+M1.1 hardened the data path: a legacy repository-path upgrade does not recompute provides, so the old rows are preserved (with a warning); `installed_provides.version` is now `NOT NULL DEFAULT ''` with an in-place migration for existing databases; and ELF scanning reads the 4-byte magic before loading the full file, skipping large non-ELF payloads.
+
+M2A extends provides to the native track: native `.xpkg` installs record package-self and ELF `DT_SONAME` provides, and older native installations are backfilled once from `installed_files` plus the target rootfs. A new provider policy (`native_baseline = true`, `cross_ecosystem_soname = false`) lets native libraries satisfy `libc.so.6`-style sonames for `.deb`/`.rpm`. Arch repository indexes now carry raw `depends` and `provides`; M2E removed the legacy fallback, so v2 Arch entries must carry both fields.
+
+M2B migrates package identity to `(ecosystem, name)`: the database tables, uninstall, file ownership and `remove` are all ecosystem-aware, so a native and an Arch package with the same name coexist. `remove` refuses to guess when a name is ambiguous and accepts `--origin <native|arch|deb|rpm>`. Provides backfill now covers every ecosystem (including RPM) and only scans packages without a Soname record. Repository indexes are v2: `provides`/`depends_raw` are `Option<Vec<String>>`, so a v2 leaf package with two empty lists still uses the new model. M2E later removed the v1 fallback entirely. Alias constraints are intersected for same-direction bounds and mixed or contradictory bounds fail closed. RPM `rtld(GNU_HASH)` maps to glibc.
+
+M2D replaces the minimal dot-decimal compatibility comparator with three ecosystem-specific implementations: Debian uses dpkg's `epoch:upstream-revision` rules including `~`, mixed alphabetic/numeric segments and exact revisions; RPM uses `rpmvercmp` over `epoch:version-release` including `~` and `^`; Arch uses pacman vercmp over `epoch:pkgver-pkgrel` including alphabetic `pkgver` segments and `pkgrel`. `=` uses the ecosystem comparator (Debian/RPM `=1.0` does not match `1.0-1`; Arch follows `vercmp`, so `=1.0` matches `1.0-1`), while `>=`, `<=`, `>`, `<`, alias constraint intersection and provider matching all use the same comparator. Native `.xpkg` versions remain decimal dotted versions via `capability::Version`; empty versions, non-numeric epochs and `Any` version comparisons still fail closed.
+
+M2E aligns the Arch comparator with the system `vercmp`: `pkgrel` is compared only when both sides have one, so `1.0 == 1.0-1` and `=1.0` matches `1.0-1` (Debian/RPM remain strict). It also removes the legacy `[mappings]` table: a config containing it now fails to load with a migration error, and sync parses Arch dependencies structurally, checking only `glibc` against the GLIBC baseline. Repository indexes must be v2; a v1 index is rejected with an instruction to re-run `xrpkg sync`, and the old Arch installation fallback is gone. `--no-native-baseline` disables the native soname/file fallback while leaving the cross-ecosystem flags independent.
+
+M2F closes the system-level edges: `repo-add` can upgrade a v1 index in place to v2 (native entries kept, old Arch entries dropped with a warning), debug-only crash points exercise recovery after publish and after the DB commit, a read-only target root fails before committing and leaves the database unchanged (or rolls back a published file), and `--root /` is rejected with a mount-point instruction. The crash injection is compiled as a no-op in release builds; the release binary is built with `cargo build --release --locked`.
+
+M2C adds file-path requirements (for example RPM `Requires: /bin/sh`). Paths are normalized (leading `/`, `//` and `.` are folded; `..` is rejected) and matched only against the installed file inventory, never by scanning the whole rootfs; if the requested path is a symlink in the target root, its target is matched once. A native owner satisfies another ecosystem's file path through `native_baseline`, while non-native cross-ecosystem matches stay off unless `--allow-cross-ecosystem-files` (or `--allow-cross-ecosystem-soname` for sonames) is passed; both flags print a warning because mixing distributions can break ABIs and paths. Provides backfill reads the table once and groups by package, and identity migration drops orphan provides rows with a warning instead of rolling back. M2E later removed v1 indexes; a fresh `xrpkg sync` replaces the Arch entries in the index instead of merging, so deleted packages and old `provides`/`depends_raw` values do not linger.
 
 ### Arch repository sync and installation
 
@@ -295,7 +326,7 @@ xrpkg sync tuna
 xrpkg sync https://mirrors.ustc.edu.cn/archlinux/core/os/x86_64/
 ```
 
-`sync` downloads `.pkg.tar.zst` files concurrently, checks SHA256, runs the ABI guard, and indexes accepted packages with `origin = "arch"`. `--jobs <n>` controls the download worker count. Progress bars are colored and only drawn when stderr is a terminal; in scripts and CI they are hidden automatically.
+`sync` downloads `.pkg.tar.zst` files concurrently, checks SHA256, runs the ABI guard, and indexes accepted packages with `origin = "arch"`. The index records raw Arch `depends` and `provides`; repository Arch installs use them with the provides model, while indexes without these fields fall back to the legacy path and print a warning asking for a re-sync. `--jobs <n>` controls the download worker count. Progress bars are colored and only drawn when stderr is a terminal; in scripts and CI they are hidden automatically.
 
 A synced Arch package is installed through the compatibility track:
 
@@ -405,6 +436,8 @@ src/
   hooks.rs       lifecycle hooks and hook sandbox
   repo.rs        repository indexes, cache, downloads, cleanup
   download.rs    streaming HTTP/local downloads and progress bars
+  ecosystem.rs   ecosystem, requirement, capability and version model
+  provides.rs    provides index, ELF SONAME/NEEDED scan, dependency resolution
   ui.rs          localized CLI output, tables, help, and color policy
   mirrors.rs     config/mirrors.toml loading and priority resolution
   sync.rs        Arch core.db sync and parallel ingest
@@ -448,7 +481,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Current local result: **206 tests passed across 35 test targets**. Some tests require `unshare`, user namespaces, `gpg`, `setcap` (root-only capability test), and `zstd`.
+Current local result: **286 tests passed across 41 test targets**. Some tests require `unshare`, user namespaces, `gpg`, `setcap` (root-only capability test), and `zstd`.
 
 Each test binary uses its own temporary `XDG_CACHE_HOME`, so parallel test binaries no longer share `~/.cache/xrpkg` and cannot collide with `Text file busy` (ETXTBSY).
 
@@ -470,14 +503,22 @@ The build sandbox isolates mounts and the filesystem view, but it is not a virtu
 - Not production-ready.
 - The ABI baseline is `GLIBC_2.44`, but the committed glibc recipe builds 2.39; `repo/glibc-2.44.xpkg` cannot currently be rebuilt from this tree.
 - LFS glibc/gcc recipes are present and configure-verified; full toolchain builds are long and hardware-dependent.
-- Compat tracks record external packages in the native database, but do not rewrite their dependency metadata.
+- Compat tracks record external packages in the same database with an ecosystem label, but do not rewrite their dependency metadata.
 - `.deb`/`.rpm` payloads support relative symlinks only; absolute targets and `.deb` hardlinks are not installed.
 - `sync` does not sign the repository automatically; the existing `repo-sign` step is still required before `xrpkg update`.
 - Only the Arch/Pacman ecosystem is synced in this phase; apt/dnf are not implemented.
 - Repository signatures depend on a system `gpg` installation.
 - The checked-in `repo/xrpkg-repo.toml` indexes only part of `repo/`; regenerate it with `repo-add` before treating it as a complete index.
 - Writing RPM `security.capability` requires root or `CAP_SETFCAP`; the root-only capability test is skipped otherwise.
+- Live-root installation is not supported: `--root /` (including `/./` and `//`) is rejected before opening the database. Mount the target partition and pass `--root <mountpoint>`.
+- Crash injection (`XRPKG_TEST_CRASH_POINT`) is debug-only; release builds ignore it. Read-only-target recovery tests skip themselves when run as root because `chmod 0555` cannot simulate a read-only filesystem there.
 - Post-install `ldconfig`/`fc-cache` are best-effort: missing tools or failures only warn and leave committed files in place.
+- Native providers satisfy non-native sonames and file paths by default (`native_baseline`); `--no-native-baseline` disables that fallback. Non-native cross-ecosystem substitution requires `--allow-cross-ecosystem-soname` / `--allow-cross-ecosystem-files` and emits a warning.
+- File-path dependencies resolve only from installed files and one symlink target inside the target root; repository candidates have no file list, so they cannot satisfy a file path. No full rootfs scan is performed.
+- Compat version comparison follows Debian dpkg, RPM `rpmvercmp` and Arch pacman vercmp, including Debian/RPM `~`, RPM `^`, epochs, revisions and alphabetic segments; Arch compares `pkgrel` only when both sides have one. Native `.xpkg` still uses decimal dotted versions. Empty versions, non-numeric epochs, `Any` version comparisons and RPM rich dependencies remain fail-closed.
+- Repository indexes must be v2. v1 indexes are rejected with an instruction to re-run `xrpkg sync`; Arch entries must have `depends_raw`/`provides` (empty lists are valid). Re-running sync replaces old Arch entries rather than merging.
+- Package identity is `(ecosystem, name)`; legacy single-key databases are migrated automatically, and unknown origins abort the migration without changing the old database.
+- Alias constraints are intersected only for same-direction bounds; mixed bounds and contradictory equal bounds fail closed. Legacy `[mappings]`, v1 indexes and the old sync path are removed; only `[arch.aliases]`/`[deb.aliases]`/`[rpm.aliases]` are accepted.
 
 [中文](#zh)
 
@@ -495,13 +536,13 @@ The build sandbox isolates mounts and the filesystem view, but it is not a virtu
 
 当前目标基线为 **glibc 2.44**、x86_64。仓库内已提交的配方仍是 LFS 12.1 那一套（glibc 2.39 / Linux 6.7.4）；见“配方”和 `PROGRESS.md` 的“已知差距”。
 
-> **状态：** 实验性，阶段 32。原生/兼容安装、Arch 同步、并发下载、仓库签名、构建流程和阶段 32 的兼容发布改动都有测试覆盖，但还不是生产级包管理器；XROS 上的完整 XFCE/Xorg 安装尚未形成文档。
+> **状态：** 实验性，阶段 33-M2F。原生/兼容安装、Arch 同步、并发下载、仓库签名、构建流程、阶段 32 的兼容发布改动和 M2B/M2C/M2D/M2E/M2F 的生态、provides、文件路径、版本与系统加固模型都有测试覆盖，但还不是生产级包管理器；XROS 上的完整 XFCE/Xorg 安装尚未形成文档。
 
 ### 主要特性
 
 - **原生 `.xpkg` 格式**：zstd 压缩 tar，包含 `metadata.toml`、文件载荷和生命周期 hooks。
 - **resolvo 依赖求解**：支持能力/版本约束、增量计划和已安装包状态。
-- **SQLite 状态**：`installed_packages`、`installed_files`、`installed_hooks` 是卸载和升级的唯一事实来源。
+- **SQLite 状态**：`installed_packages`、`installed_files`、`installed_hooks`、`installed_provides` 以 `(ecosystem, name)` 为身份，是卸载和升级的唯一事实来源。
 - **ABI 守门**：发布到目标 Rootfs 前检查 ELF 的 GLIBC 符号版本。
 - **生命周期 hooks**：`pre_install`、`post_install`、`pre_remove`、`post_remove`、`pre_upgrade`、`post_upgrade` 在非特权 chroot 沙箱中执行。
 - **元数据保真**：解包、原生打包和发布都会保留 SUID/SGID、属主和扩展属性（包括 `security.capability`）；同时解析 GNU tar `SCHILY.xattr.*` 与 libarchive `LIBARCHIVE.xattr.*` 两种 PAX 记录。
@@ -598,7 +639,9 @@ xrpkg install ./hello-1.0.xpkg \
 卸载：
 
 ```sh
-xrpkg --remove hello --root /tmp/xrpkg-root --db /tmp/xrpkg-root/local.db
+xrpkg remove hello --root /tmp/xrpkg-root --db /tmp/xrpkg-root/local.db
+# 同名 native/arch 并存时指定生态：
+xrpkg remove hello --origin native --root /tmp/xrpkg-root --db /tmp/xrpkg-root/local.db
 ```
 
 ### 构建行为
@@ -720,9 +763,35 @@ xrpkg install ./package.rpm
 xrpkg install ./package.pkg.tar.zst
 ```
 
-解析 Debian、RPM、Arch 元数据，通过 `config/deps_map.toml` 映射依赖，并把文件与 hooks 记录到 native SQLite 数据库。外部包不会被转换成 `.xpkg`。映射表同时覆盖 Debian/RPM 依赖名和 Arch soname（如 `libz.so`、`libsystemd.so`）。`.deb`/`.rpm` 中的相对符号链接会按与原生包相同的 Rootfs 逃逸规则校验后安装；绝对目标会被拒绝。RPM 的 `%caps` 文本会转换为 Linux VFS `security.capability` 字节；写入该属性需要 root 或 `CAP_SETFCAP`，失败时安装中止，而不是静默丢掉 capability。
+解析 Debian、RPM、Arch 元数据，通过 provides/别名模型解析依赖（`config/deps_map.toml` 现在只含 `[*.aliases]`），并把文件与 hooks 记录到 native SQLite 数据库。外部包不会被转换成 `.xpkg`。M2E 已移除 legacy `[mappings]` 中的 soname 条目；Arch soname 由包的 provides 提供。`.deb`/`.rpm` 中的相对符号链接会按与原生包相同的 Rootfs 逃逸规则校验后安装；绝对目标会被拒绝。RPM 的 `%caps` 文本会转换为 Linux VFS `security.capability` 字节；写入该属性需要 root 或 `CAP_SETFCAP`，失败时安装中止，而不是静默丢掉 capability。
 
-依赖闭包已在 xrpkg 之外解决时（例如手工缝合的 Arch 闭包），可用 `--no-deps` 只跳过预检；ABI 守门和事务发布仍会执行。
+依赖闭包已在 xrpkg 之外解决时（例如手工缝合的 Arch 闭包），可用 `--no-deps` 跳过依赖预检和 `DT_NEEDED` 闭包校验并打印 warning；ABI 守门和事务发布仍会执行。
+
+### 生态依赖模型（M1）
+
+本地兼容安装改用结构化能力，不再依赖一张全局依赖表：
+
+- 每条需求携带生态（`native`/`arch`/`deb`/`rpm`/`any`）、种类（包名、soname、虚拟包、文件路径、rich）、版本约束和 Debian 的 `|` 替代项；
+- provides 来自包元数据和 ELF `DT_SONAME`，连同提供者包名和 soname 文件路径写入 `installed_provides` 表；
+- 别名位于 `config/deps_map.toml` 的 `[arch.aliases]`、`[deb.aliases]`、`[rpm.aliases]`；soname 不允许作为别名 key，必须由 provides 提供；
+- 本地安装先查已安装 provides、已安装包名、别名和仓库候选，发布前再对暂存 ELF 的每个 `DT_NEEDED` 做闭包校验；
+- `--no-deps` 会跳过预检和闭包校验并打印 warning，ABI 守门仍然执行。
+
+M1 的 soname 只允许同生态满足；M2A 增加一个例外：native provider 默认可以为其他生态的 soname 兜底；非 native 跨生态替换默认关闭。M1 最初使用最小比较器（epoch + 数字点分 upstream，release 不同即 fail-closed）；M2D 已替换为三套真实的生态比较器。旧 `[mappings]` 已在 M2E 移除，只接受 `[*.aliases]`。
+
+M1.1 加固了数据路径：旧仓库路径升级时不会重新计算 provides，而是保留旧记录并打印 warning；`installed_provides.version` 改为 `NOT NULL DEFAULT ''`，已有数据库会自动迁移；ELF 扫描先读 4 字节 magic，非 ELF 大文件不会被整体读入。
+
+M2B 把包身份迁移为 `(ecosystem, name)`：数据库、卸载、文件归属和 `remove` 全部按生态区分，同名 native/arch 包可以共存；`remove` 遇到同名多生态会报错并提示 `--origin <native|arch|deb|rpm>`。provides 回填覆盖所有生态（包括 RPM），只扫描没有 Soname 记录的包。仓库索引升级为 v2：`provides`/`depends_raw` 是 `Option<Vec<String>>`，v2 叶子包的空列表仍走新模型；M2E 之后 v1 回退已完全移除。别名约束只做同方向求交，混合方向/矛盾 = 约束 fail-closed；RPM `rtld(GNU_HASH)` 映射到 glibc。
+
+M2D 用三套生态专用实现替换最小点分兼容比较器：Debian 按 dpkg 的 `epoch:upstream-revision` 规则，支持 `~`、字母/数字混合段和精确 revision；RPM 按 `rpmvercmp` 比较 `epoch:version-release`，支持 `~` 和 `^`；Arch 按 pacman vercmp 比较 `epoch:pkgver-pkgrel`，支持字母 `pkgver` 段和 `pkgrel`。`=` 使用各生态比较器（Debian/RPM 的 `=1.0` 不匹配 `1.0-1`；Arch 按 `vercmp`，`=1.0` 匹配 `1.0-1`），`>=`、`<=`、`>`、`<`、别名约束求交和 provider 匹配都走同一比较器。native `.xpkg` 继续通过 `capability::Version` 使用点分十进制；空版本、非数字 epoch 和 `Any` 生态版本比较仍 fail-closed。
+
+M2E 把 Arch 比较器对齐系统 `vercmp`：只有两侧都有 pkgrel 时才比较 pkgrel，因此 `1.0 == 1.0-1`、`=1.0` 匹配 `1.0-1`（Debian/RPM 仍保持严格）。同时删除 legacy `[mappings]`：配置中出现该表会直接报错并提示迁移；sync 改用 `parse_arch_requirement` 结构化解析 Arch 依赖，只对 `glibc` 检查 GLIBC 基线。仓库索引只接受 v2，v1 索引会报错并提示重新运行 `xrpkg sync`，旧的 Arch 安装回退路径已删除。新增 `--no-native-baseline`，关闭 native soname/文件路径兜底；跨生态开关仍各自独立。
+
+M2F 收口系统级边界：`repo-add` 可以把 v1 索引原地升级为 v2（保留原生条目，丢弃旧 Arch 条目并 warning）；仅 debug 构建启用的崩溃注入覆盖“发布后/DB 提交后”恢复；只读目标 Rootfs 在提交前失败且 DB 不变（或已发布文件回滚）；`--root /` 被拒绝并提示使用挂载点。崩溃注入在 release 中是空操作，release 用 `cargo build --release --locked` 构建。
+
+M2C 增加文件路径依赖（例如 RPM `Requires: /bin/sh`）。路径会规范化（折叠前导 `/`、`//` 和 `.`，拒绝 `..`），只匹配已安装文件清单，不扫描整个 Rootfs；如果需求路径在目标 Rootfs 中是符号链接，会按链接目标再匹配一次。native 属主可以按 `native_baseline` 为其他生态的文件路径兜底；非 native 跨生态默认拒绝，需显式加 `--allow-cross-ecosystem-files`（soname 对应 `--allow-cross-ecosystem-soname`），开关打开会打印混装警告。provides 回填改为只读一次表并按包分组；身份迁移遇到找不到所属包的 provides 孤儿记录只 warning 后丢弃，不再回滚。M2E 之后 v1 仓库索引已移除；重新 `xrpkg sync` 会整体替换旧 Arch 条目，被删除的包和旧 `provides`/`depends_raw` 不会残留。
+
+M2A 把 provides 扩展到原生轨道：原生 `.xpkg` 安装会写入包自身能力和 ELF `DT_SONAME`；旧系统会基于 `installed_files` + 目标 Rootfs 自动回填一次。新增提供者策略（`native_baseline = true`、`cross_ecosystem_soname = false`），让 native 库为 `.deb`/`.rpm` 的 `libc.so.6` 等 soname 兜底。Arch 仓库索引现在记录原始 `depends` 和 `provides`；M2E 已删除旧回退路径，v2 Arch 条目必须带这两个字段。
 
 ### Arch 仓库同步与安装
 
@@ -743,7 +812,7 @@ xrpkg sync tuna
 xrpkg sync https://mirrors.ustc.edu.cn/archlinux/core/os/x86_64/
 ```
 
-`sync` 会并发下载 `.pkg.tar.zst`，校验 SHA256，运行 ABI 守门，并把通过的包以 `origin = "arch"` 写入本地索引。`--jobs <n>` 控制下载线程数，默认是 `min(available_parallelism, 8)`；`--repo-dir <dir>` 可覆盖默认的 `repo/` 输出目录。stderr 不是终端时进度条自动隐藏，不污染 CI 日志。
+`sync` 会并发下载 `.pkg.tar.zst`，校验 SHA256，运行 ABI 守门，并把通过的包以 `origin = "arch"` 写入本地索引。索引记录原始 Arch `depends` 与 `provides`；带这些字段的仓库 Arch 安装使用 provides 模型，缺失时回退旧路径并提示重新 `xrpkg sync`。`--jobs <n>` 控制下载线程数，默认是 `min(available_parallelism, 8)`；`--repo-dir <dir>` 可覆盖默认的 `repo/` 输出目录。stderr 不是终端时进度条自动隐藏，不污染 CI 日志。
 
 安装已同步的 Arch 包：
 
@@ -853,6 +922,8 @@ src/
   hooks.rs       生命周期 hooks 与 hook 沙箱
   repo.rs        仓库索引、缓存、下载、清理
   download.rs    统一下载与进度条
+  ecosystem.rs   生态、需求、能力与版本模型
+  provides.rs    provides 索引、ELF SONAME/NEEDED 扫描与依赖解析
   ui.rs          多语言 CLI 输出、表格、帮助与颜色策略
   mirrors.rs     config/mirrors.toml 加载与优先级解析
   sync.rs        Arch core.db 同步与并发入库
@@ -896,7 +967,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-当前本地结果：**35 个测试目标、206 个测试通过**。部分测试需要 `unshare`、user namespace、`gpg`、`setcap`（root-only capability 用例）和 `zstd`。
+当前本地结果：**41 个测试目标、286 个测试通过**。部分测试需要 `unshare`、user namespace、`gpg`、`setcap`（root-only capability 用例）和 `zstd`。
 
 每个测试二进制使用独立的临时 `XDG_CACHE_HOME`，并行运行的测试目标不再共用 `~/.cache/xrpkg`，不会再出现 `Text file busy`（ETXTBSY）冲突。
 
@@ -918,13 +989,21 @@ cargo fmt --check
 - 尚未达到生产级。
 - ABI 基线是 `GLIBC_2.44`，但仓库内已提交的 glibc 配方构建的是 2.39；`repo/glibc-2.44.xpkg` 当前无法从本仓库重建。
 - LFS glibc/gcc 配方已包含并验证 configure；完整工具链构建耗时长且依赖硬件。
-- 兼容轨道会把外部包记录到 native 数据库，但不会重写其依赖元数据。
+- 兼容轨道会把外部包连同生态标签记录到同一个数据库，但不会重写其依赖元数据。
 - `.deb`/`.rpm` 只支持相对符号链接；绝对目标和 `.deb` 硬链接尚未安装。
 - `sync` 不会自动签名仓库；执行 `xrpkg update` 前仍需走既有 `repo-sign` 流程。
 - 本阶段只同步 Arch/Pacman 生态，尚未实现 apt/dnf。
 - 仓库签名依赖系统 `gpg`。
 - 仓库内 `repo/xrpkg-repo.toml` 只索引了 `repo/` 的一部分产物；把它当完整索引前先用 `repo-add` 重新生成。
 - 写入 RPM `security.capability` 需要 root 或 `CAP_SETFCAP`；非 root 时 root-only 能力测试会明确跳过。
+- 不开放活根安装：`--root /`（包括 `/./`、`//`）会在打开数据库前被拒绝；请挂载目标分区后使用 `--root <挂载点>`。
+- 崩溃注入 `XRPKG_TEST_CRASH_POINT` 仅 debug 构建有效，release 为空操作；只读目标盘测试在 root 下会明确跳过（chmod 无法模拟只读）。
 - 安装后 `ldconfig`/`fc-cache` 是 best-effort：工具缺失或失败只告警，已提交文件保持不变。
+- native provider 默认可以为非 native soname 和文件路径兜底（`native_baseline`）；`--no-native-baseline` 可关闭该兜底。非 native 跨生态替换需要 `--allow-cross-ecosystem-soname` / `--allow-cross-ecosystem-files`，并会打印警告。
+- 文件路径依赖只从已安装文件清单和目标 Rootfs 内的一次符号链接解析中查找；仓库候选没有文件清单，不能满足文件路径依赖，也不会做全盘扫描。
+- 兼容轨道版本比较按 Debian dpkg、RPM `rpmvercmp` 和 Arch pacman vercmp，支持 Debian/RPM 的 `~`、RPM 的 `^`、epoch、revision 和字母段；Arch 只在两侧都有 pkgrel 时比较 pkgrel；native `.xpkg` 仍使用点分十进制。空版本、非数字 epoch、`Any` 生态版本比较和 RPM rich dependency 仍 fail-closed。
+- 仓库索引只接受 v2；v1 索引会报错并提示重新运行 `xrpkg sync`。Arch 条目必须带 `depends_raw`/`provides`（空列表合法）。重新 sync 会重建索引，旧 Arch 条目被替换而不是合并。
+- 包身份现在是 `(ecosystem, name)`；旧单主键数据库自动迁移，未知 origin 会中止迁移并保留旧库。
+- 别名约束只做同方向求交；上下界混合和矛盾的 `=` 约束 fail-closed。legacy `[mappings]`、v1 索引和旧 sync 路径已移除，只接受 `[arch.aliases]`/`[deb.aliases]`/`[rpm.aliases]`。
 
 [English](#english)

@@ -7,6 +7,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use tar::{Builder, Header};
 use tempfile::TempDir;
+use xrpkg::ecosystem::Ecosystem;
 use xrpkg::state::LocalDb;
 
 const CONTROL: &str = "Package: deb-hook-test\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libssl3 (>= 1.1)\nDescription: hook and origin test\n";
@@ -139,11 +140,11 @@ fn deb_install_records_origin_files_and_hooks_then_remove_runs_postrm() {
     assert_eq!(installed[0].version_raw, "1.0-1");
     assert_eq!(installed[0].origin, "deb");
     assert_eq!(
-        db.list_files("deb-hook-test").unwrap(),
+        db.list_files(Ecosystem::Deb, "deb-hook-test").unwrap(),
         ["usr/share/deb-hook-test/file.txt"]
     );
     let hook_phases = db
-        .list_hooks("deb-hook-test")
+        .list_hooks(Ecosystem::Deb, "deb-hook-test")
         .unwrap()
         .into_iter()
         .map(|hook| hook.phase)
@@ -377,7 +378,7 @@ fn failed_external_upgrade_restores_old_files_and_database() {
     assert_eq!(installed.len(), 1);
     assert_eq!(installed[0].version_raw, "1.0-1");
     assert_eq!(
-        db.list_files("deb-rollback").unwrap(),
+        db.list_files(Ecosystem::Deb, "deb-rollback").unwrap(),
         ["usr/share/deb-rollback/old.txt"]
     );
 }

@@ -26,6 +26,19 @@ use crate::xpkg::Rootfs;
 pub(crate) const TXN_DIR: &str = ".xrpkg-txn";
 const JOURNAL_NAME: &str = "journal";
 
+/// 测试用故障注入点；release 构建为空操作。
+///
+/// 取值由测试通过 `XRPKG_TEST_CRASH_POINT` 指定，命中后直接 abort，模拟
+/// 进程在文件发布与数据库提交之间崩溃。生产构建不会触发。
+pub(crate) fn test_crash_point(name: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    if std::env::var("XRPKG_TEST_CRASH_POINT").ok().as_deref() == Some(name) {
+        std::process::abort();
+    }
+}
+
 /// 一条文件操作日志。
 #[derive(Clone, Debug)]
 enum Record {
@@ -66,8 +79,12 @@ impl Transaction {
         recover(target.path(), db)?;
 
         let txn_root = target.path().join(TXN_DIR);
-        fs::create_dir_all(&txn_root)
-            .map_err(|error| format!("创建事务目录 `{}` 失败: {error}", txn_root.display()))?;
+        fs::create_dir_all(&txn_root).map_err(|error| {
+            format!(
+                "创建事务目录 `{}` 失败（目标 Rootfs 可能只读或权限不足）: {error}",
+                txn_root.display()
+            )
+        })?;
 
         let mut dir = txn_root.join(format!("{}-{}", std::process::id(), nonce()));
         for attempt in 0..16 {
@@ -77,7 +94,10 @@ impl Transaction {
                     dir = txn_root.join(format!("{}-{}-{attempt}", std::process::id(), nonce()));
                 }
                 Err(error) => {
-                    return Err(format!("创建事务目录 `{}` 失败: {error}", dir.display()))
+                    return Err(format!(
+                        "创建事务目录 `{}` 失败（目标 Rootfs 可能只读或权限不足）: {error}",
+                        dir.display()
+                    ))
                 }
             }
         }
@@ -182,7 +202,7 @@ impl Transaction {
 
             fs::rename(&temp, &destination).map_err(|error| {
                 format!(
-                    "原子发布 `{}` -> `{}` 失败: {error}",
+                    "原子发布 `{}` -> `{}` 失败（目标可能只读或权限不足）: {error}",
                     temp.display(),
                     destination.display()
                 )

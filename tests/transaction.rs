@@ -6,6 +6,7 @@ use std::path::Path;
 
 use tempfile::TempDir;
 use xrpkg::capability::Version;
+use xrpkg::ecosystem::Ecosystem;
 use xrpkg::solver::SelectedPackage;
 use xrpkg::state::{LocalDb, PackageInstall};
 use xrpkg::transaction::Transaction;
@@ -13,6 +14,7 @@ use xrpkg::xpkg::Rootfs;
 
 fn package_install(name: &str, version: &str) -> PackageInstall {
     PackageInstall {
+        ecosystem: Ecosystem::Native,
         package: SelectedPackage {
             name: name.to_string(),
             version: Version::parse(version).unwrap(),
@@ -21,6 +23,7 @@ fn package_install(name: &str, version: &str) -> PackageInstall {
         origin: "native".to_string(),
         files: vec!["bin/a".to_string()],
         hooks: Vec::new(),
+        provides: None,
     }
 }
 

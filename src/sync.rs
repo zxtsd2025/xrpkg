@@ -21,10 +21,13 @@ use flate2::read::GzDecoder;
 use indicatif::ProgressBar;
 
 use crate::abi::{AbiGuard, MAX_GLIBC_VERSION};
-use crate::capability::{Capability, Version};
+use crate::capability::Version;
 use crate::compat_arch::verify_arch_abi;
-use crate::deps_map::DependencyMapper;
 use crate::download;
+use crate::ecosystem::{
+    parse_arch_requirement, CapabilityKey, Ecosystem, PackageId, ProvidedCapability, Requirement,
+    RequirementKind, VersionKey,
+};
 use crate::repo::{self, RepoPackage};
 use crate::ui;
 
@@ -69,6 +72,7 @@ pub struct ArchRepoEntry {
     pub name: String,
     pub version: String,
     pub depends: Vec<String>,
+    pub provides: Vec<String>,
     pub filename: String,
     pub sha256: Option<String>,
     pub csize: Option<u64>,
@@ -111,23 +115,17 @@ impl SystemBaseline {
 /// 同步一个 Arch 镜像目录，使用默认并发度。
 ///
 /// `mirror_url` 可以是 `https://.../core/os/x86_64/`、`file:///path/mirror`
-/// 或普通本地目录；`repo_dir` 是本地仓库目录，`deps_map_path` 是依赖映射表。
-pub fn sync_mirror(
-    mirror_url: &str,
-    repo_dir: &Path,
-    deps_map_path: &Path,
-) -> Result<SyncReport, Error> {
-    sync_mirror_with_options(mirror_url, repo_dir, deps_map_path, &SyncOptions::default())
+/// 或普通本地目录；`repo_dir` 是本地仓库目录。
+pub fn sync_mirror(mirror_url: &str, repo_dir: &Path) -> Result<SyncReport, Error> {
+    sync_mirror_with_options(mirror_url, repo_dir, &SyncOptions::default())
 }
 
 /// 带并发参数和进度条的同步入口。
 pub fn sync_mirror_with_options(
     mirror_url: &str,
     repo_dir: &Path,
-    deps_map_path: &Path,
     options: &SyncOptions,
 ) -> Result<SyncReport, Error> {
-    let mapper = DependencyMapper::load_or_create(deps_map_path)?;
     let baseline = SystemBaseline::xros()?;
     let guard = AbiGuard::new(MAX_GLIBC_VERSION)?;
     let entries = load_arch_entries(mirror_url)?;
@@ -142,8 +140,45 @@ pub fn sync_mirror_with_options(
     let mut report = SyncReport::default();
     let mut candidates = Vec::new();
     for entry in entries {
-        let dependencies = match map_dependencies(&entry.depends, &mapper) {
-            Ok(dependencies) => dependencies,
+        let requirements = match entry
+            .depends
+            .iter()
+            .map(|dependency| parse_arch_requirement(dependency))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(requirements) => requirements,
+            Err(error) => {
+                ui::warn(&ui::pick(
+                    format!(
+                        "跳过包 {} {}：依赖解析失败: {error}",
+                        entry.name, entry.version
+                    ),
+                    format!(
+                        "Skipping package {} {}: dependency parsing failed: {error}",
+                        entry.name, entry.version
+                    ),
+                ));
+                report.failed += 1;
+                continue;
+            }
+        };
+
+        match first_unsatisfied(&requirements, &baseline) {
+            Ok(Some(requirement)) => {
+                ui::warn(&ui::pick(
+                    format!(
+                        "跳过包 {} {}：依赖 `{requirement}` 无法由 XROS GLIBC 基线满足",
+                        entry.name, entry.version
+                    ),
+                    format!(
+                        "Skipping package {} {}: dependency `{requirement}` is not satisfied by the XROS GLIBC baseline",
+                        entry.name, entry.version
+                    ),
+                ));
+                report.skipped_dependencies += 1;
+                continue;
+            }
+            Ok(None) => {}
             Err(error) => {
                 ui::warn(&ui::pick(
                     format!("跳过包 {} {}：{error}", entry.name, entry.version),
@@ -152,27 +187,11 @@ pub fn sync_mirror_with_options(
                 report.failed += 1;
                 continue;
             }
-        };
-
-        if let Some((source, mapped)) = first_unsatisfied(&dependencies, &baseline) {
-            ui::warn(&ui::pick(
-                format!(
-                    "跳过包 {} {}：依赖 `{source}` 映射为 `{mapped}`，无法由 XROS 基线满足",
-                    entry.name, entry.version
-                ),
-                format!(
-                    "Skipping package {} {}: dependency `{source}` maps to `{mapped}`, not satisfied by the XROS baseline",
-                    entry.name, entry.version
-                ),
-            ));
-            report.skipped_dependencies += 1;
-            continue;
         }
 
-        let requires = dependencies
-            .into_iter()
-            .map(|(_, capability)| capability.to_string())
-            .collect();
+        // `requires` 只保存结构化需求的显示文本；Arch 条目不会进入 native
+        // solver（build_pool 只消费 origin=None 的原生包）。
+        let requires = requirements.iter().map(ToString::to_string).collect();
         candidates.push((entry, requires));
     }
 
@@ -225,6 +244,8 @@ pub fn sync_mirror_with_options(
                     name: entry.name,
                     version: entry.version,
                     requires,
+                    depends_raw: Some(entry.depends),
+                    provides: Some(entry.provides),
                     filename: entry.filename,
                     sha256: success.sha256.clone(),
                     origin: Some(ARCH_ORIGIN.to_string()),
@@ -262,7 +283,7 @@ pub fn sync_mirror_with_options(
     }
 
     if !indexed.is_empty() {
-        let index = repo::add_index_entries(repo_dir, &indexed)?;
+        let index = repo::replace_arch_index_entries(repo_dir, &indexed)?;
         ui::ok(&ui::pick(
             format!(
                 "仓库索引已更新: {} ({} 个包)",
@@ -420,8 +441,24 @@ fn parse_desc(text: &str, source: &Path) -> Result<ArchRepoEntry, Error> {
         ));
     }
 
-    let depends = sections
-        .get("DEPENDS")
+    let depends = multi_values(&sections, "DEPENDS");
+    let provides = multi_values(&sections, "PROVIDES");
+
+    Ok(ArchRepoEntry {
+        name,
+        version,
+        depends,
+        provides,
+        filename,
+        sha256,
+        csize,
+    })
+}
+
+/// 读取某个 `%KEY%` 下的多行值；缺失时返回空列表。
+fn multi_values(sections: &BTreeMap<String, Vec<String>>, key: &str) -> Vec<String> {
+    sections
+        .get(key)
         .map(|lines| {
             lines
                 .iter()
@@ -430,16 +467,7 @@ fn parse_desc(text: &str, source: &Path) -> Result<ArchRepoEntry, Error> {
                 .map(ToString::to_string)
                 .collect()
         })
-        .unwrap_or_default();
-
-    Ok(ArchRepoEntry {
-        name,
-        version,
-        depends,
-        filename,
-        sha256,
-        csize,
-    })
+        .unwrap_or_default()
 }
 
 /// 把 `desc` 拆成 `%KEY%` 到多行值的映射。
@@ -497,37 +525,52 @@ fn single_field(
     })
 }
 
-/// 把 Arch 依赖映射为内部 Capability，并保留原始依赖文本用于报错。
-fn map_dependencies(
-    depends: &[String],
-    mapper: &DependencyMapper,
-) -> Result<Vec<(String, Capability)>, Error> {
-    depends
-        .iter()
-        .map(|dependency| {
-            mapper
-                .map_capability_quiet(dependency)
-                .map(|capability| (dependency.clone(), capability))
-        })
-        .collect()
-}
-
-/// 找出第一条被基线明确判定为不满足的依赖。
+/// 找出第一条被 GLIBC 基线明确判定为不满足的依赖；只检查 `glibc`。
 ///
-/// 基线里没有的包名不做判断：它们可能由同一个仓库里的其它 Arch 包提供。
+/// 其他依赖视为由同一仓库或系统基线提供，不在这里拦截。版本比较仍按
+/// Arch 语义，错误信息保留结构化依赖文本。
 fn first_unsatisfied<'a>(
-    dependencies: &'a [(String, Capability)],
+    requirements: &'a [Requirement],
     baseline: &SystemBaseline,
-) -> Option<(&'a str, &'a Capability)> {
-    for (source, mapped) in dependencies {
-        let Some(available) = baseline.version_of(&mapped.name) else {
+) -> Result<Option<&'a Requirement>, Error> {
+    for requirement in requirements {
+        if requirement.kind != RequirementKind::Package || requirement.name != "glibc" {
+            continue;
+        }
+        let Some(available) = baseline.version_of("glibc") else {
             continue;
         };
-        if !mapped.matches(available) {
-            return Some((source.as_str(), mapped));
+        let provided = ProvidedCapability {
+            key: CapabilityKey {
+                ecosystem: Ecosystem::Arch,
+                kind: RequirementKind::Package,
+                name: "glibc".to_string(),
+            },
+            version: Some(VersionKey {
+                ecosystem: Ecosystem::Arch,
+                raw: available.to_string(),
+            }),
+            provider: PackageId {
+                ecosystem: Ecosystem::Arch,
+                name: "glibc".to_string(),
+            },
+            path: None,
+        };
+        let satisfied = match &requirement.constraint {
+            Some(constraint) => constraint.matches(&provided),
+            None => Ok(true),
+        };
+        match satisfied {
+            Ok(true) => {}
+            Ok(false) => return Ok(Some(requirement)),
+            Err(error) => {
+                return Err(format!(
+                    "依赖 `{requirement}` 的 GLIBC 基线比较失败: {error}"
+                ))
+            }
         }
     }
-    None
+    Ok(None)
 }
 
 /// 下载/校验成功后的结果；`missing_sha` 用于稍后统一打印告警。
@@ -630,12 +673,13 @@ mod tests {
 
     #[test]
     fn parses_multiline_depends_from_desc() {
-        let text = "%FILENAME%\nfoo-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nfoo\n\n%VERSION%\n1.0-1\n\n%DEPENDS%\nglibc\nlibfoo>=1.0\n\n%CSIZE%\n12345\n\n%SHA256SUM%\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        let text = "%FILENAME%\nfoo-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nfoo\n\n%VERSION%\n1.0-1\n\n%DEPENDS%\nglibc\nlibfoo>=1.0\n\n%PROVIDES%\nfoo=1.0-1\nlibfoo.so=1-64\n\n%CSIZE%\n12345\n\n%SHA256SUM%\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
         let entry = parse_desc(text, Path::new("foo-1.0-1/desc")).unwrap();
 
         assert_eq!(entry.name, "foo");
         assert_eq!(entry.version, "1.0-1");
         assert_eq!(entry.depends, ["glibc", "libfoo>=1.0"]);
+        assert_eq!(entry.provides, ["foo=1.0-1", "libfoo.so=1-64"]);
         assert_eq!(entry.filename, "foo-1.0-1-x86_64.pkg.tar.zst");
         assert_eq!(entry.csize, Some(12345));
         assert!(entry.sha256.is_some());
@@ -653,23 +697,27 @@ mod tests {
 
     #[test]
     fn rejects_baseline_violating_dependency() {
-        let mapper = DependencyMapper::default();
         let baseline = SystemBaseline::xros().unwrap();
-        let dependencies = map_dependencies(&["glibc>=2.45".to_string()], &mapper).unwrap();
+        let dependencies = vec![parse_arch_requirement("glibc>=2.45").unwrap()];
 
-        let rejected = first_unsatisfied(&dependencies, &baseline).unwrap();
+        let rejected = first_unsatisfied(&dependencies, &baseline)
+            .unwrap()
+            .unwrap();
 
-        assert_eq!(rejected.0, "glibc>=2.45");
-        assert_eq!(rejected.1.to_string(), "glibc >= 2.45");
+        assert_eq!(rejected.to_string(), "arch:glibc >= 2.45");
     }
 
     #[test]
     fn allows_dependency_at_or_below_the_baseline() {
-        let mapper = DependencyMapper::default();
         let baseline = SystemBaseline::xros().unwrap();
-        let dependencies =
-            map_dependencies(&["glibc>=2.44".to_string(), "libfoo".to_string()], &mapper).unwrap();
+        let dependencies = vec![
+            parse_arch_requirement("glibc>=2.44").unwrap(),
+            parse_arch_requirement("libfoo").unwrap(),
+            parse_arch_requirement("libfoo.so.1").unwrap(),
+        ];
 
-        assert!(first_unsatisfied(&dependencies, &baseline).is_none());
+        assert!(first_unsatisfied(&dependencies, &baseline)
+            .unwrap()
+            .is_none());
     }
 }

@@ -46,7 +46,10 @@ impl Rootfs {
             .map_err(|error| format!("规范化 Rootfs `{}` 失败: {error}", requested.display()))?;
 
         if path == Path::new("/") {
-            return Err("拒绝把宿主根目录 `/` 作为安装 Rootfs".to_string());
+            return Err(
+                "拒绝把宿主根目录 `/` 作为安装目标；请挂载目标分区后使用 `--root <挂载点>`"
+                    .to_string(),
+            );
         }
 
         Ok(Self { path })

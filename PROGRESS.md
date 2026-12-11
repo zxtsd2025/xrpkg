@@ -57,14 +57,86 @@
 - **工具链**：新增 `rust-toolchain.toml`（stable），本机不再需要手动设置 `RUSTUP_TOOLCHAIN`，普通 `cargo` 命令即可工作。
 - **测试基线**：35 个测试目标、206 个测试通过；fmt/clippy 全绿。
 
+## 阶段 33-M1：三生态能力模型基础（已完成）
+- **模型**：新增 `src/ecosystem.rs`，定义 `Ecosystem`（native/arch/deb/rpm/any）、`Requirement`（kind/name/constraint/alternatives）、`CapabilityKey`、`ProvidedCapability`、`VersionKey`；版本比较 M1 只支持数字点分、soname ABI 整数，并处理 epoch/release；`~` 和 RPM rich dependency fail-closed。
+- **三生态解析**：Arch `.PKGINFO` 的 depend/provides、RPM 的 Requires/Provides/Conflicts/Obsoletes、Debian 的 Depends/Pre-Depends/Provides/Conflicts 都解析为结构化需求；Debian `|` 保留为 alternatives，`:any` 等架构限定符剥离；RPM `pkgconfig(...)` 保留完整虚拟名，`/usr/bin/sh` 归为文件路径。
+- **provides 索引**：新增 `src/provides.rs`；从元数据 provides 和暂存 ELF 的 `DT_SONAME` 提取提供能力，同一 soname 去重并保留第一个文件路径；扫描失败只 warning，不阻止安装。
+- **SQLite**：新增 `installed_provides` 表；`PackageInstall` 携带 provides，与 `installed_packages` 在同一 SQLite 事务写入；升级先删旧 provides，卸载删除；失败回滚由原事务保证。
+- **别名命名空间**：`config/deps_map.toml` 增加 `[arch.aliases]`/`[deb.aliases]`/`[rpm.aliases]`；旧 `[mappings]` 标为 legacy，只供 sync/仓库旧路径；soname 出现在别名 key 或目标时直接报错。
+- **本地安装**：`install_deb`/`install_rpm`/本地 `.pkg.tar.zst` 使用结构化预检（已安装 provides → 已安装包名 → 别名 → 仓库候选），并在发布前做 `DT_NEEDED` 闭包校验；`--no-deps` 跳过两项并打印 warning，ABI 守门仍执行；仓库 Arch 下载路径保持旧逻辑。
+- **测试**：新增 `tests/ecosystem.rs`、`tests/provides.rs`、`tests/compat_local.rs`，覆盖三生态解析、provides/ELF 扫描、SQLite 升级/卸载、三种本地包闭环、缺失 soname 和 `--no-deps`；当前 38 个测试目标、234 个测试通过，fmt/clippy 全绿。
+- **已知边界**：soname 只允许同生态；原生包与旧仓库路径暂不写 provides；版本语义和 rich dependency 是最小实现；`installed_packages` 仍以包名为 key；别名命中时只应用目标约束，原始约束尚未求交（M2 完善）。
+
+## 阶段 33-M1.1：provides 数据保护与版本假阳性修复（已完成）
+- **旧路径保留 provides**：`PackageInstall.provides` 改为 `Option<Vec<ProvidedCapability>>`；`Some(list)` 先删旧记录再写入，`Some(vec![])` 明确清空，`None` 不删除也不写入。本地 `.deb`/`.rpm`/本地 `.pkg.tar.zst` 传 `Some(...)`；仓库下载的 Arch 与原生 `.xpkg` 传 `None`；旧仓库路径升级时打印 warning 保留旧 provides。
+- **release fail-closed**：`compare_package_versions` 拆出 epoch/upstream/release；epoch 不同直接比较，upstream 按点分数字比较，upstream 相同时 release 缺失或相同视为相等，release 不同返回明确错误；`~`、`+`、非数字 upstream 继续 fail-closed。
+- **provides 版本非空 + 迁移**：`installed_provides.version` 改为 `TEXT NOT NULL DEFAULT ''`；旧数据库在事务内重建表并把 NULL 归一化为 ''；写入 None → ''，读取 '' → None。新增旧 schema 迁移测试和重复无版本提交测试。
+- **ELF 扫描优化**：`scan_elf_provides` / `scan_elf_needed` 先 `File::open` 读 4 字节 magic，非 ELF 不再全量读取；不足 4 字节或读取失败计入 warning。
+- **测试**：38 个测试目标、239 个测试通过；fmt/clippy 全绿。新增 None 保留/Some 清空、release 假阳性、旧 schema 迁移、无版本去重、大非 ELF 文件跳过等用例。
+
+## 阶段 33-M2A：系统基线 provides 与仓库 Arch provides（已完成）
+- **WP0 小修**：`read_elf` 对不足 4 字节的文件静默跳过；旧仓库 provides warning 改用 `ui::warn`（双语/ASCII 回退）；`VersionConstraint::matches` 的 `=` 在两侧 release 存在性不同或 release 不同时返回 false（fail-closed），`>=` 语义不变。
+- **native provides**：`installer::install_changes` 为每个 native 包写入自提供 Package 能力 + 暂存 ELF 的 `DT_SONAME`（仅扫描该包 files）；新增 `provides::backfill_native_provides`，按 `installed_files` + 目标 Rootfs 为旧 native 包回填，已有 provides 的包跳过，幂等；本地兼容安装预检前调用，Rootfs 不可读时 warning。
+- **跨生态策略**：新增 `ProviderPolicy { native_baseline: true, cross_ecosystem_soname: false }`；`ProvidedCapability::satisfies_with_policy` / `ProvidesIndex::find_with_policy` 仅对 soname 放宽 native→其他生态；Package/Virtual 规则不变；`ResolveContext`/`missing_needed` 接入策略。
+- **仓库 Arch provides**：`ArchRepoEntry` 解析 `%PROVIDES%`；`RepoPackage` 新增 `depends_raw`/`provides`（serde 默认空，兼容旧索引）；`sync` 写入索引；`ArchDownload` 携带仓库条目。仓库 Arch 安装在有这些字段时走新模型（解析 `depends_raw`、构造 repository provides、闭包校验、写 provides），缺失时回退旧路径并 warning 要求重新 sync。
+- **测试**：新增 native 安装写 provides、旧库回填幂等、native libc 满足 Deb/RPM soname、native baseline 策略、仓库 mock provides/depends_raw 新模型、旧索引回退等用例；当前 38 个测试目标、243 个测试通过，fmt/clippy 全绿。
+- **手工证据**：临时 Rootfs 安装带 `libc.so.6` SONAME 的 native fixture 后，依赖它的 `.deb`/`.rpm` 预检与闭包通过；mock 仓库 provider/consumer 的 Arch 安装走新模型成功。
+
+## 阶段 33-M2B：包身份、全量回填与仓库索引 v2（已完成）
+- **复合身份**：数据库四张表迁移为 `(ecosystem, name)`；`installed_packages.version/version_raw`、`installed_files`、`installed_hooks`、`installed_provides` 全部按生态隔离；旧库在事务内迁移，未知 origin 中止并保留旧库，`PRAGMA foreign_key_check` 为空。
+- **API/CLI**：`InstalledPackage` 增加 `ecosystem`，`PackageInstall` 增加 `ecosystem`；`list_files/list_hooks/package_exists/file_claimed_by_other/commit/remove_package_records/list_provides` 全部复合身份；`uninstall::remove_package` 接收 ecosystem；`xrpkg list` 增加 Ecosystem 列；`remove` 同名多生态时报错并支持 `--origin native|arch|deb|rpm`。
+- **全量回填**：`backfill_installed_provides` 覆盖 native/arch/deb/rpm，只对没有 Soname provides 的包扫描 installed_files，写自提供 + Soname，幂等；install_deb/install_rpm/install_arch（新旧路径）预检前调用。
+- **仓库索引 v2**：`RepoPackage.depends_raw/provides` 改为 `Option<Vec<String>>`；`RepoIndex.format=2`；v2 叶子包 `Some(vec![])` 走新模型，v1 缺字段回退并 warning；`repository_provides` 单个坏条目只 warning 并跳过；`ArchDownload.new_model` 由 format + 字段存在性决定。
+- **RPM 别名**：新增 `rtld(GNU_HASH)` -> `any:glibc >= 2.44`，RPM fixture 同时依赖 `libc.so.6()(64bit)` 验证通过。
+- **别名约束求交**：同方向下界/上界取更强；`=` 与另一约束做包含检查；混合方向/矛盾约束 fail-closed，错误信息包含源约束和目标约束。
+- **测试**：39 个测试目标、253 个测试通过；新增旧库迁移/回滚、同名跨生态共存/卸载歧义、全量回填、RPM 回填、仓库 v2 叶子包、坏 provides 跳过、rtld、别名求交等用例；fmt/clippy 全绿。
+
+## 阶段 33-M2C：文件路径依赖、跨生态策略与回填/迁移加固（已完成）
+- **文件路径依赖**：`LocalDb::file_owners()` 一次返回全部 `(ecosystem, package, path)`；新增 `provides::FileOwners`（`from_installed`/`add`/`find`/`find_any`），路径规范化为无前导 `/` 的相对形式，折叠 `//`、`.`，拒绝 `..`；`ResolveContext` 增加 `file_owners`。`try_resolve` 对 `FilePath` 只查已安装文件属主，不做全盘扫描；目标 Rootfs 内若需求路径是符号链接，会按链接目标再匹配一次。找不到时明确报错“仓库候选没有文件清单”。`missing_needed` 仍只处理 soname。
+- **跨生态文件策略**：`ProviderPolicy` 增加 `cross_ecosystem_files: false`；native 属主继续由 `native_baseline` 兜底，非 native 跨生态文件默认拒绝。新增 CLI `--allow-cross-ecosystem-soname` / `--allow-cross-ecosystem-files`，开关打开时打印混装 ABI/路径 warning；`preflight_compat_requirements` 和 `check_needed_closure` 都使用同一策略。
+- **回填加固**：`backfill_installed_provides` 在循环外只调用一次 `list_provides()`，用 `group_provides_by_package` 按 `(ecosystem, package)` 分组；保留旧的非 Soname provides，再合并自提供和新扫描 Soname。
+- **迁移孤儿**：身份迁移的 `installed_provides` 复制改为 `JOIN installed_packages_old ON p.name = ip.package`（M2D 又补上 `ip.ecosystem = p.origin`）；统计未 join 的孤儿，warning 后丢弃，`foreign_key_check` 仍为 0，不因孤儿回滚整库迁移。
+- **v1 索引弃用**：`repo::update` / `load_cached` 对 format<2 或缺 `depends_raw`/`provides` 的索引 warning：“v1 仓库索引将在 M2E 移除，请重新运行 `xrpkg sync`”。
+- **sync 覆盖式重建**：新增 `repo::replace_arch_index_entries`，重新 sync 时保留原生 `.xpkg` 条目，整体替换 Arch 条目并写 format=2；被镜像删除的包从索引消失，旧 `provides`/`depends_raw` 不残留。
+- **测试**：39 个测试目标、263 个测试通过；新增 `/bin/sh` native/Arch 跨生态、路径规范化、按身份共享路径、符号链接目标、`ProviderPolicy::strict()`、20 包回填、迁移孤儿、v1 warning、重新 sync 覆盖等用例；fmt/clippy 全绿。
+
+## 阶段 33-M2D：三套版本语义（已完成）
+- **Debian**：`compare_versions` 按 dpkg 语义拆 `epoch:upstream-revision`；epoch 整数，upstream/revision 使用 `verrevcmp`（字母/数字段交替、`~` 低于空串、其他字符按权重），`+`、`.`、字母不再 fail-closed。
+- **RPM**：按 `epoch:version-release` 拆包，version/release 使用 `rpmvercmp`；支持 `~`（低于空串）和 `^`（高于空串但低于其他字符），数字段按数值比较。
+- **Arch**：按 `epoch:pkgver-pkgrel` 拆包，pkgver/pkgrel 使用 pacman vercmp 的段比较；复用 RPM 段比较核心但不启用 `~`/`^` 特殊语义（与系统 `vercmp` 一致）。M2D 曾按空串比较缺失 pkgrel；M2E 已按 `vercmp` 修正为“任一侧缺 pkgrel 则忽略 pkgrel”。
+- **约束与别名**：删除 `strict_package_equal` M1 特判，`=` 直接用生态比较器（Debian/RPM 的 `=1.0` 不匹配 `1.0-1`；Arch 见 M2E）；`>=`/`<=`/`>`/`<`、`ProvidedCapability::satisfies`、`combine_alias_constraints`、`constraint_allows` 全部走同一入口。`Any` 生态版本比较继续报错；native `.xpkg` 仍用 `capability::Version`。
+- **迁移 join 修复**：provides 复制条件加上 `ip.ecosystem = p.origin`，生态不一致按孤儿丢弃；`count_orphan_provides` 同步，warning 统计准确。
+- **v1 弃用**：warning 文案改为“将在 M2E 移除”。
+- **测试**：新增 `tests/version_semantics.rs`（7 个用例）覆盖三套表驱动、`=` 精确性、`~`/`^`/epoch 范围、非法形态、别名求交；`compat_local` 新增 Debian/RPM/Arch 三个本地包 CLI 用例；更新 ecosystem 单元测试的旧 fail-closed 断言。40 个测试目标、273 个测试通过；fmt/clippy 全绿。
+
+## 阶段 33-M2E：Arch vercmp 对齐与 legacy/v1 清理（已完成）
+- **Arch vercmp**：`compare_arch_versions` 只在两侧 pkgrel 都非空时比较 pkgrel；任一侧缺省则忽略，因此 `1.0 == 1.0-1`、`=1.0` 匹配 `1.0-1`，与系统 `vercmp` 一致。Debian/RPM 的 `=` 仍严格。
+- **删除 legacy 映射**：`DependencyMapper` 只保留别名表（`load_or_create`/`alias`/`aliases`）；检测到 `[mappings]` 直接报错并提示迁移到 `[*.aliases]` 后重新 sync。删除 `mappings` 字段、legacy 模板、`map_dependency`/`map_capability*`/`external_dependency_name` 以及三个 compat 模块的 `mapped_requirements`。
+- **sync 结构化**：sync 用 `parse_arch_requirement` 解析 `%DEPENDS%`，只把 `glibc` 与 GLIBC 基线比较；其他依赖视为由同仓库/系统提供。`sync_mirror*` 删除 `deps_map_path` 参数。`RepoPackage.requires` 对 Arch 条目保存结构化需求的显示文本，native solver 仍只消费 `origin=None` 的原生包。
+- **删除 v1 索引**：`RepoIndex.format` 只接受 2；v1 报错“v1 仓库索引已移除，请重新运行 `xrpkg sync`”。删除 `warn_legacy_index`、`ArchDownload.new_model`/`uses_new_model`、`install_arch` 的旧回退分支；v2 Arch 条目必须有 `depends_raw`/`provides`。`replace_arch_index_entries` 仍可把旧 v1 索引原地升级为 v2（保留原生条目）。
+- **`--no-native-baseline`**：将 `ProviderPolicy.native_baseline` 设为 false，打印 warning；跨生态 soname/file 开关保持独立。默认仍为 true。
+- **测试**：40 个测试目标、278 个测试通过；新增 Arch vercmp 交叉表（含缺 pkgrel）、`--no-native-baseline` soname/文件路径、v1 拒绝后重新 sync、legacy `[mappings]` 拒绝、native solver 忽略 Arch requires 等用例；fmt/clippy 全绿。
+
+## 阶段 33-M2F：系统级硬化与最终收口（已完成）
+- **repo_add v1 升级**：新增 `load_index_for_rebuild`，`repo-add` 与 `replace_arch_index_entries` 共用；v1 索引保留原生条目、丢弃 Arch 条目并 warning，重建为 format 2；未知 format 报错。
+- **崩溃注入**：`transaction::test_crash_point` 仅在 `cfg!(debug_assertions)` 下读取 `XRPKG_TEST_CRASH_POINT`；注入点位于 installer 的“发布后”和“DB 提交后、日志清理前”；命中时 `std::process::abort()`。release 构建为空操作。
+- **只读 Rootfs**：`Transaction::begin`/发布错误信息补充“目标 Rootfs 可能只读或权限不足”；只读根目录在提交前失败，DB 无记录；只读子目录发布失败时回滚已发布文件并保留旧文件。
+- **`--root /`**：CLI 在打开数据库前拒绝字面量 `/`，并对已存在路径做规范化，因此 `/./`、`//` 也会失败；`Rootfs::prepare` 保留拒绝。错误提示挂载目标分区后使用 `--root <挂载点>`。未添加 `--allow-live-root`。
+- **测试**：新增 `tests/crash_recovery.rs`（2 个 CLI 级崩溃恢复用例）、repo v1 升级 2 个用例、`--root /` 与 `/./`、`//` 别名 2 个用例、只读根目录/只读子目录 2 个用例。41 个测试目标、286 个测试通过；`cargo build --release --locked` 通过，release 二进制忽略故障点。
+- **文档**：README/PROGRESS/agent prompt 更新到阶段 33-M2F。
+
 ## 当前任务 (In Progress)
-**下一阶段待定**
-- `Rootfs::prepare` 仍拒绝 `/`，真实系统写入需从宿主挂载目标分区后使用 `--root <挂载点>`；是否开放受控的 `--root /` 需要单独的安全设计（本阶段非目标）。
-- 真实断电注入、只读目标盘的回归测试尚未实现；并发锁与安装后触发器已在本阶段完成。
-- RPM `%caps` 的 root 端到端 `getcap` 验证需要 root 环境；非 root 时只能验证解析结果与失败/回滚路径。
+**阶段 33 已收口；后续按新任务单排期**
+- 非 native 跨生态默认策略调整。
+- 活根安装仍不开放；`--root /` 明确拒绝。
+- 仓库候选文件清单（core.files）仍未实现，文件路径依赖只查已安装文件。
+- 真实断电注入（非进程 abort）仍未覆盖。
 
 ## 已知差距 (Known Gaps)
 - 配方落后于基线：`recipes/glibc.toml` 仍是 2.39，`recipes/linux.toml` 是 6.7.4；`repo/glibc-2.44.xpkg` 存在，但无法用当前仓库内的配方重建。
 - `repo/xrpkg-repo.toml` 只索引了 `repo/` 的一部分产物（8 个包），与目录内容不同步；在重新生成索引前不要把它当作完整仓库清单。
 - `.deb`/`.rpm` 的绝对符号链接与 `.deb` 硬链接尚未支持；相对符号链接已覆盖。
-- 文档已对齐到阶段 31/32 的实际状态；此前 `AGENTS.md` 的“仅标准库/禁止 resolvo”和旧测试计数均已修正。
+- 仓库索引只接受 v2；v1 索引必须重新 sync 才能使用，Arch 条目缺少 `depends_raw`/`provides` 会被拒绝。
+- 非 native 跨生态 soname/文件路径默认关闭，可通过 CLI 开关显式放开；文件路径依赖只查已安装文件清单，仓库候选没有文件清单。
+- Debian/RPM/Arch 三套版本语义已实现，Arch 缺 pkgrel 的语义已对齐 `vercmp`；空版本、非数字 epoch、`Any` 生态版本比较和 RPM rich dependency 仍 fail-closed。
+- 文档已对齐到阶段 31/32/33-M1/M2A/M2B/M2C/M2D/M2E/M2F 的实际状态；此前 `AGENTS.md` 的“仅标准库/禁止 resolvo”和旧测试计数均已修正。

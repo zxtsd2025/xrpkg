@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 
 use crate::abi::{AbiGuard, MAX_GLIBC_VERSION};
 use crate::capability::Version;
+use crate::ecosystem::Ecosystem;
 use crate::hooks::{
     self, HookScript, POST_INSTALL, POST_UPGRADE, PRE_INSTALL, PRE_REMOVE, PRE_UPGRADE,
 };
+use crate::provides;
 use crate::solver::SelectedPackage;
 use crate::staging::StagingDir;
 use crate::state::{LocalDb, PackageInstall};
@@ -66,6 +68,24 @@ pub fn install_changes(
             abi_guard.check_file(&package.name, file, &staged_file)?;
         }
 
+        let (elf_provides, warnings) = provides::scan_elf_provides_for_files(
+            staging.path(),
+            &files,
+            Ecosystem::Native,
+            &package.name,
+        );
+        for warning in warnings {
+            ui::warn(&warning);
+        }
+        let mut package_provides = provides::metadata_provides(
+            Ecosystem::Native,
+            &package.name,
+            &package.version.to_string(),
+            &[],
+        );
+        package_provides.extend(elf_provides);
+        let package_provides = provides::dedup_provides(package_provides);
+
         let file_count = ui::count(files.len(), "file", "files", "个文件");
         ui::step(&ui::pick(
             format!(
@@ -78,15 +98,21 @@ pub fn install_changes(
             ),
         ));
         installs.push(PackageInstall {
+            ecosystem: Ecosystem::Native,
             package: package.clone(),
             version_raw: package.version.to_string(),
             origin: "native".to_string(),
             files,
             hooks,
+            provides: Some(package_provides),
         });
     }
 
-    let installed = db.list_installed()?;
+    let installed = db
+        .list_installed()?
+        .into_iter()
+        .filter(|package| package.ecosystem == Ecosystem::Native)
+        .collect::<Vec<_>>();
     let mut upgrades = Vec::new();
     for (index, install) in installs.iter().enumerate() {
         let Some(old) = installed
@@ -109,8 +135,8 @@ pub fn install_changes(
             package_name: install.package.name.clone(),
             old_origin: old.origin.clone(),
             old_version_raw: old.version_raw.clone(),
-            old_files: db.list_files(&install.package.name)?,
-            old_hooks: db.list_hooks(&install.package.name)?,
+            old_files: db.list_files(Ecosystem::Native, &install.package.name)?,
+            old_hooks: db.list_hooks(Ecosystem::Native, &install.package.name)?,
         });
     }
 
@@ -178,6 +204,7 @@ pub fn install_changes(
             rootfs.path().display()
         ),
     ));
+    transaction::test_crash_point("after_publish_before_db_commit");
 
     let new_files = installs
         .iter()
@@ -223,6 +250,7 @@ pub fn install_changes(
         let rollback = transaction.rollback();
         return Err(join_rollback(error, rollback));
     }
+    transaction::test_crash_point("after_db_commit_before_journal_cleanup");
     transaction.commit();
     let _ = transaction::remove_empty_directories(rootfs.path(), &directories);
     let removed_for_triggers = removed_files
@@ -296,7 +324,7 @@ fn remove_obsolete_files(
                 continue;
             }
             let package_name = &installs[upgrade.install_index].package.name;
-            if db.file_claimed_by_other(package_name, file)? {
+            if db.file_claimed_by_other(Ecosystem::Native, package_name, file)? {
                 continue;
             }
             let relative = xpkg::sanitize_relative(Path::new(file))

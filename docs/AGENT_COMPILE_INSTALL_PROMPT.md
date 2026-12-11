@@ -4,7 +4,7 @@
 
 ---
 
-你接手的是 `xrpkg` 项目（阶段 32：跨生态仓库同步 + Arch/XFCE 兼容安装 + 并发下载/进度条）。你的任务是**编译、验证并安装**，不是重新设计或扩展功能。
+你接手的是 `xrpkg` 项目（阶段 33-M2F：系统级硬化（崩溃/只读/--root /）+ Arch vercmp 对齐 + legacy/v1 清理 + 三套版本语义 + 文件路径依赖 + 跨生态策略 + 三生态能力模型 + Arch/XFCE 兼容安装 + 并发下载/进度条）。你的任务是**编译、验证并安装**，不是重新设计或扩展功能。
 
 ## 环境与位置
 
@@ -49,7 +49,7 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test
 
 - `cargo fmt --check` 通过；
 - `cargo clippy --all-targets -- -D warnings` 通过；
-- `cargo test`：35 个测试目标、206 个测试通过、0 失败。测试会为每个测试二进制使用独立临时缓存目录，不再写 `~/.cache/xrpkg`。
+- `cargo test`：41 个测试目标、286 个测试通过、0 失败。测试会为每个测试二进制使用独立临时缓存目录，不再写 `~/.cache/xrpkg`。
 
 如果测试失败，保留完整输出并报告，不要把它当成产品功能通过。
 
@@ -145,7 +145,7 @@ xrpkg sync 2>&1 | head -n 3
 1) cd /home/zxtsd/xrpkg
 2) cargo fmt --check
 3) cargo clippy --all-targets -- -D warnings
-4) CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test（期望 35 个测试目标、206 个测试通过；测试使用独立临时缓存目录）
+4) CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test（期望 41 个测试目标、286 个测试通过；测试使用独立临时缓存目录）
 5) cargo build --release --locked
 6) install -Dm755 target/release/xrpkg ~/.local/bin/xrpkg
 7) cargo test --test sync -- --nocapture

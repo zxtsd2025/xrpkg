@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::capability::{Capability, Version};
 use crate::download;
+use crate::ecosystem::Ecosystem;
 use crate::installer;
 use crate::mirrors::Mirror;
 use crate::resolvo_solver::incremental_plan;
@@ -63,6 +64,11 @@ pub struct RepoPackage {
     pub version: String,
     #[serde(default)]
     pub requires: Vec<String>,
+    /// Arch 原始 depend / provides（v2 新模型；v1/旧索引为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_raw: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provides: Option<Vec<String>>,
     pub filename: String,
     pub sha256: String,
     /// 外部生态标记；`None` 表示原生 `.xpkg`，`Some("arch")` 表示 Arch 包。
@@ -381,6 +387,8 @@ pub fn repo_add(repo_dir: &Path, package_path: &Path) -> Result<RepoIndex, Error
         name: metadata.name.clone(),
         version: metadata.version.to_string(),
         requires: metadata.requires.iter().map(ToString::to_string).collect(),
+        depends_raw: None,
+        provides: None,
         filename,
         sha256,
         origin: None,
@@ -394,24 +402,123 @@ pub fn repo_add(repo_dir: &Path, package_path: &Path) -> Result<RepoIndex, Error
 /// 调用方负责先把文件放进 `repo_dir`；本函数只校验条目、去重并原子写回
 /// `xrpkg-repo.toml`，不复制包文件。
 pub fn add_index_entries(repo_dir: &Path, entries: &[RepoPackage]) -> Result<RepoIndex, Error> {
+    add_index_entries_inner(repo_dir, entries)
+}
+
+/// 读取索引用于重建；v1 索引原地升级为 v2，只保留原生条目。
+///
+/// 该辅助函数由 `repo-add` 和 sync 共用，保证两条重建路径使用同一套
+/// v1 升级/丢弃规则。
+fn load_index_for_rebuild(index_path: &Path, repo_dir: &Path) -> Result<RepoIndex, Error> {
+    if !index_path.is_file() {
+        return Ok(empty_repo_index(repo_dir));
+    }
+    let text = fs::read_to_string(index_path)
+        .map_err(|error| format!("读取仓库索引 `{}` 失败: {error}", index_path.display()))?;
+    let parsed: RepoIndex =
+        toml::from_str(&text).map_err(|error| format!("解析仓库索引失败: {error}"))?;
+    match parsed.format {
+        2 => {
+            validate_index(&parsed, None)?;
+            Ok(parsed)
+        }
+        1 => {
+            validate_repo_name(&parsed.name)?;
+            let arch_count = parsed
+                .packages
+                .iter()
+                .filter(|package| package.origin.as_deref() == Some("arch"))
+                .count();
+            let mut rebuilt = RepoIndex {
+                format: 2,
+                name: parsed.name,
+                arch: if parsed.arch.is_empty() {
+                    std::env::consts::ARCH.to_string()
+                } else {
+                    parsed.arch
+                },
+                packages: Vec::new(),
+            };
+            for package in parsed
+                .packages
+                .into_iter()
+                .filter(|package| package.origin.is_none())
+            {
+                validate_package_entry(&package)?;
+                rebuilt.packages.push(package);
+            }
+            if arch_count > 0 {
+                ui::warn(&ui::pick(
+                    format!(
+                        "检测到 v1 索引：v1 Arch 条目已丢弃，请重新 sync（共 {arch_count} 个）"
+                    ),
+                    format!(
+                        "v1 index detected: v1 Arch entries were dropped; re-run sync ({arch_count} entries)."
+                    ),
+                ));
+            }
+            Ok(rebuilt)
+        }
+        other => Err(format!("不支持的仓库索引格式版本 {other}")),
+    }
+}
+
+/// 空仓库索引；从目录名推导仓库名。
+fn empty_repo_index(repo_dir: &Path) -> RepoIndex {
+    RepoIndex {
+        format: 2,
+        name: repo_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("local")
+            .to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        packages: Vec::new(),
+    }
+}
+
+/// 同步用覆盖式重建：用本次镜像的 Arch 条目整体替换旧 Arch 条目。
+///
+/// 原生 `.xpkg` 条目（`repo-add` 写入）保留；镜像里已删除的 Arch 包会从索引
+/// 消失，旧 provides/depends_raw 不会残留。
+pub fn replace_arch_index_entries(
+    repo_dir: &Path,
+    entries: &[RepoPackage],
+) -> Result<RepoIndex, Error> {
     fs::create_dir_all(repo_dir)
         .map_err(|error| format!("创建仓库目录 `{}` 失败: {error}", repo_dir.display()))?;
     let index_path = repo_dir.join(INDEX_FILENAME);
-    let mut index = if index_path.is_file() {
-        load_index(&index_path, None)?
-    } else {
-        RepoIndex {
-            format: 1,
-            name: repo_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("local")
-                .to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-            packages: Vec::new(),
-        }
-    };
+    let mut index = load_index_for_rebuild(&index_path, repo_dir)?;
 
+    index.format = 2;
+    index
+        .packages
+        .retain(|package| package.origin.as_deref() != Some("arch"));
+    for entry in entries {
+        validate_package_entry(entry)?;
+        let package_path = repo_dir.join(&entry.filename);
+        if !package_path.is_file() {
+            return Err(format!(
+                "仓库 `{}` 中缺少包文件 `{}`",
+                repo_dir.display(),
+                package_path.display()
+            ));
+        }
+        index.packages.push(entry.clone());
+    }
+    sort_packages(&mut index.packages);
+    write_index(&index_path, &index)?;
+    Ok(index)
+}
+
+fn add_index_entries_inner(repo_dir: &Path, entries: &[RepoPackage]) -> Result<RepoIndex, Error> {
+    fs::create_dir_all(repo_dir)
+        .map_err(|error| format!("创建仓库目录 `{}` 失败: {error}", repo_dir.display()))?;
+    let index_path = repo_dir.join(INDEX_FILENAME);
+    let mut index = load_index_for_rebuild(&index_path, repo_dir)?;
+
+    // M2E 起索引只有 v2；repo-add 的原生条目也写 format = 2。
+    index.format = 2;
     for entry in entries {
         validate_package_entry(entry)?;
         let package_path = repo_dir.join(&entry.filename);
@@ -554,7 +661,11 @@ pub fn clean_cache(
     db: &LocalDb,
 ) -> Result<CleanReport, Error> {
     let repos = load_cached(config_path, cache_dir)?;
-    let installed = db.list_installed()?;
+    let installed = db
+        .list_installed()?
+        .into_iter()
+        .filter(|package| package.ecosystem == Ecosystem::Native)
+        .collect::<Vec<_>>();
     let installed_versions = installed
         .iter()
         .map(|package| (package.name.clone(), package.version.clone()))
@@ -669,6 +780,11 @@ pub struct ArchDownload {
     pub name: String,
     pub version: String,
     pub path: PathBuf,
+    /// 仓库索引中的 Arch 条目（用于构造仓库 provides 索引）。
+    pub repository: Vec<RepoPackage>,
+    /// 当前包的原始 Arch depends / provides（v2 索引保证存在）。
+    pub depends_raw: Vec<String>,
+    pub provides: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -718,7 +834,11 @@ pub fn install_from_repositories_with_mirrors(
     let repos = load_cached(config_path, cache_dir)?;
     let keyring = keyring_path(config_path)?;
     let pool = build_pool(&repos)?;
-    let installed = db.list_installed()?;
+    let installed = db
+        .list_installed()?
+        .into_iter()
+        .filter(|package| package.ecosystem == Ecosystem::Native)
+        .collect::<Vec<_>>();
     let arch_package = select_arch_package(&repos, requested);
     let native_available = pool
         .packages
@@ -737,10 +857,17 @@ pub fn install_from_repositories_with_mirrors(
         })?;
         let mirrors = crate::mirrors::load(mirrors_path)?;
         let path = download_arch_package(package, cache_dir, &mirrors)?;
+        let repository = repos
+            .iter()
+            .flat_map(|repo| repo.index.packages.iter().cloned())
+            .collect();
         return Ok(RepositoryInstall::Arch(ArchDownload {
             name: package.name.clone(),
             version: package.version.clone(),
             path,
+            repository,
+            depends_raw: package.depends_raw.clone().unwrap_or_default(),
+            provides: package.provides.clone().unwrap_or_default(),
         }));
     }
 
@@ -891,16 +1018,12 @@ fn parse_index(text: &str, expected_name: Option<&str>) -> Result<RepoIndex, Err
     Ok(index)
 }
 
-/// 加载仓库目录中的索引。
-fn load_index(path: &Path, expected_name: Option<&str>) -> Result<RepoIndex, Error> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("读取仓库索引 `{}` 失败: {error}", path.display()))?;
-    parse_index(&text, expected_name)
-}
-
 /// 校验索引格式和所有包条目。
 fn validate_index(index: &RepoIndex, expected_name: Option<&str>) -> Result<(), Error> {
-    if index.format != 1 {
+    if index.format != 2 {
+        if index.format == 1 {
+            return Err("v1 仓库索引已移除，请重新运行 `xrpkg sync`".to_string());
+        }
         return Err(format!("不支持的仓库索引格式版本 {}", index.format));
     }
     validate_repo_name(&index.name)?;
@@ -958,15 +1081,25 @@ fn validate_package_entry(package: &RepoPackage) -> Result<(), Error> {
                     package.name, package.version
                 ));
             }
+            if origin == "arch" && (package.depends_raw.is_none() || package.provides.is_none()) {
+                return Err(format!(
+                    "v2 仓库索引中的 Arch 包 `{}` 缺少 depends_raw/provides；请重新运行 `xrpkg sync`",
+                    package.name
+                ));
+            }
         }
         None => {
             Version::parse(&package.version)
                 .map_err(|error| format!("仓库索引中的版本 `{}` 非法: {error}", package.version))?;
         }
     }
-    for requirement in &package.requires {
-        Capability::parse(requirement)
-            .map_err(|error| format!("仓库索引中的依赖 `{requirement}` 非法: {error}"))?;
+    // Arch 条目的 requires 只是结构化需求的显示文本，不进入 native solver；
+    // 只对原生 `.xpkg` 条目校验 native Capability。
+    if package.origin.is_none() {
+        for requirement in &package.requires {
+            Capability::parse(requirement)
+                .map_err(|error| format!("仓库索引中的依赖 `{requirement}` 非法: {error}"))?;
+        }
     }
     if package.filename.is_empty()
         || package.filename.contains(['/', '\\'])
@@ -1192,19 +1325,28 @@ mod tests {
             name: "repo".to_string(),
             url: "file:///srv/repo".to_string(),
             index: RepoIndex {
-                format: 1,
+                format: 2,
                 name: "repo".to_string(),
                 arch: "x86_64".to_string(),
                 packages: vec![RepoPackage {
                     name: "acl".to_string(),
                     version: "2.4.0-1".to_string(),
-                    requires: vec!["glibc".to_string()],
+                    requires: vec!["arch:glibc".to_string(), "arch:libfoo.so = 1".to_string()],
+                    depends_raw: Some(vec!["glibc".to_string()]),
+                    provides: Some(vec![]),
                     filename: "acl-2.4.0-1-x86_64.pkg.tar.zst".to_string(),
                     sha256: "0".repeat(64),
                     origin: Some("arch".to_string()),
                 }],
             },
         }
+    }
+
+    #[test]
+    fn build_pool_ignores_arch_requires_with_soname_text() {
+        let repos = [arch_repo()];
+        let pool = build_pool(&repos).unwrap();
+        assert!(pool.packages.is_empty());
     }
 
     #[test]

@@ -1,65 +1,23 @@
-# xrpkg 外部依赖映射表
-# 左边是 Debian/RPM/Arch 的依赖源名称，右边是 xrpkg 内部 Capability。
-[mappings]
-"libc6" = "glibc >= 2.44"
-"libssl3" = "openssl >= 3.0"
-"openssl-libs" = "openssl >= 3.0"
-"libc.so.6" = "glibc >= 2.44"# 阶段 32：XFCE/Xorg 兼容轨道需要的 soname/虚拟依赖映射。
-# 左值是 Arch 包 .PKGINFO 里的 soname，右值是提供它的 Arch 包名。
-"libFLAC.so" = "flac"
-"libaudit.so" = "audit"
-"libbrotlidec.so" = "brotli"
-"libbz2.so" = "bzip2"
-"libcap-ng.so" = "libcap-ng"
-"libcom_err.so" = "e2fsprogs"
-"libcrypt.so" = "libxcrypt"
-"libcrypto.so" = "openssl"
-"libdbus-1.so" = "dbus"
-"libegl" = "libglvnd"
-"libexpat.so" = "expat"
-"libffi.so" = "libffi"
-"libfreetype.so" = "freetype2"
-"libgcc_s.so" = "libgcc"
-"libgdbm.so" = "gdbm"
-"libgio-2.0.so" = "glib2"
-"libgl" = "libglvnd"
-"libglib-2.0.so" = "glib2"
-"libgmodule-2.0.so" = "glib2"
-"libgobject-2.0.so" = "glib2"
-"libgraphite2.so" = "graphite"
-"libgssapi_krb5.so" = "krb5"
-"libicuuc.so" = "icu"
-"libidn2.so" = "libidn2"
-"libjpeg.so" = "libjpeg-turbo"
-"libjson-glib-1.0.so" = "json-glib"
-"libkeyutils.so" = "keyutils"
-"libkrb5.so" = "krb5"
-"libltdl" = "libtool"
-"liblzma.so" = "xz"
-"libmount.so" = "util-linux-libs"
-"libmp3lame.so" = "lame"
-"libmpg123.so" = "mpg123"
-"libncursesw.so" = "ncurses"
-"libogg.so" = "libogg"
-"libopus.so" = "opus"
-"libpng16.so" = "libpng"
-"libpsl.so" = "libpsl"
-"libreadline.so" = "readline"
-"libsasl2.so" = "libsasl"
-"libseccomp.so" = "libseccomp"
-"libspeexdsp.so" = "speexdsp"
-"libss.so" = "e2fsprogs"
-"libsystemd" = "systemd-libs"
-"libsystemd.so" = "systemd-libs"
-"libudev.so" = "systemd-libs"
-"libunistring.so" = "libunistring"
-"libusb-1.0.so" = "libusb"
-"libverto-module-base" = "libverto"
-"libverto.so" = "libverto"
-"libvorbis.so" = "libvorbis"
-"libvorbisenc.so" = "libvorbis"
-"libz.so" = "zlib"
-"libzstd.so" = "zstd"
-"opengl-driver" = "mesa"
-"sh" = "bash"
-"glibc" = "glibc >= 2.44"
+# xrpkg 生态别名表
+#
+# 只允许 [arch.aliases] / [deb.aliases] / [rpm.aliases]。
+# key 只允许包名/虚拟名，不允许 soname；目标格式为 `生态:包名 约束`，
+# 省略生态前缀表示 any。旧 [mappings] 已在 M2E 移除，出现会直接报错。
+
+[arch.aliases]
+# Arch 的 glibc 由原生轨道的 glibc 满足（ABI 基线固定 2.44）。
+"glibc" = "any:glibc >= 2.44"
+
+[deb.aliases]
+# libc6 是 Debian 的 glibc 包名，XROS 使用原生 glibc。
+"libc6" = "any:glibc >= 2.44"
+# Debian 12 的 OpenSSL 3.x 运行库包名。
+"libssl3" = "any:openssl >= 3.0"
+
+[rpm.aliases]
+# Fedora/RHEL 的 OpenSSL 运行库包名。
+"openssl-libs" = "any:openssl >= 3.0"
+# RPM 包普遍声明 glibc 依赖；XROS 由原生 glibc 满足。
+"glibc" = "any:glibc >= 2.44"
+# RPM 自动生成的 rtld 虚拟依赖。
+"rtld(GNU_HASH)" = "any:glibc >= 2.44"

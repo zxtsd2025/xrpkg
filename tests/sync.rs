@@ -47,12 +47,27 @@ fn arch_package(name: &str, version: &str, depends: &[&str], files: &[(&str, &[u
     zstd::stream::encode_all(&tar[..], 3).unwrap()
 }
 
-fn desc(name: &str, version: &str, filename: &str, sha256: &str, depends: &[&str]) -> String {
+fn desc(
+    name: &str,
+    version: &str,
+    filename: &str,
+    sha256: &str,
+    depends: &[&str],
+    provides: &[&str],
+) -> String {
     let mut text = format!("%FILENAME%\n{filename}\n\n%NAME%\n{name}\n\n%VERSION%\n{version}\n\n");
     if !depends.is_empty() {
         text.push_str("%DEPENDS%\n");
         for dependency in depends {
             text.push_str(dependency);
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    if !provides.is_empty() {
+        text.push_str("%PROVIDES%\n");
+        for provide in provides {
+            text.push_str(provide);
             text.push('\n');
         }
         text.push('\n');
@@ -91,12 +106,6 @@ fn syncs_good_packages_and_filters_baseline_violations() {
     let mirror = temp.path().join("mirror");
     fs::create_dir_all(&mirror).unwrap();
     let repo_dir = temp.path().join("repo");
-    let deps_map = temp.path().join("deps_map.toml");
-    fs::write(
-        &deps_map,
-        "[mappings]\n\"libc6\" = \"glibc >= 2.44\"\n\"libc6-new\" = \"glibc >= 2.45\"\n",
-    )
-    .unwrap();
 
     let good_name = "hello-1.0-1-x86_64.pkg.tar.zst";
     let filtered_name = "needs-new-glibc-2.0-1-x86_64.pkg.tar.zst";
@@ -108,7 +117,7 @@ fn syncs_good_packages_and_filters_baseline_violations() {
         &["libc6", "libfoo"],
         &[("usr/bin/hello", b"#!/bin/sh\n")],
     );
-    let filtered_bytes = arch_package("needs-new-glibc", "2.0-1", &["libc6-new"], &[]);
+    let filtered_bytes = arch_package("needs-new-glibc", "2.0-1", &["glibc>=2.45"], &[]);
     let bad_elf_bytes = bad_elf();
     let abi_bytes = arch_package(
         "bad-abi",
@@ -132,6 +141,7 @@ fn syncs_good_packages_and_filters_baseline_violations() {
                     good_name,
                     &sha256(&good_bytes),
                     &["libc6", "libfoo"],
+                    &["hello=1.0-1", "libhello.so=1-64"],
                 ),
             ),
             (
@@ -141,7 +151,8 @@ fn syncs_good_packages_and_filters_baseline_violations() {
                     "2.0-1",
                     filtered_name,
                     &sha256(&filtered_bytes),
-                    &["libc6-new"],
+                    &["glibc>=2.45"],
+                    &[],
                 ),
             ),
             (
@@ -152,6 +163,7 @@ fn syncs_good_packages_and_filters_baseline_violations() {
                     abi_name,
                     &sha256(&abi_bytes),
                     &["glibc"],
+                    &[],
                 ),
             ),
         ],
@@ -160,7 +172,6 @@ fn syncs_good_packages_and_filters_baseline_violations() {
     let report = sync::sync_mirror_with_options(
         mirror.to_str().unwrap(),
         &repo_dir,
-        &deps_map,
         &sync::SyncOptions { jobs: 2 },
     )
     .unwrap();
@@ -180,7 +191,16 @@ fn syncs_good_packages_and_filters_baseline_violations() {
     assert_eq!(index.packages[0].version, "1.0-1");
     assert_eq!(index.packages[0].filename, good_name);
     assert_eq!(index.packages[0].origin.as_deref(), Some("arch"));
-    assert_eq!(index.packages[0].requires, ["glibc >= 2.44", "libfoo"]);
+    assert_eq!(index.packages[0].requires, ["arch:libc6", "arch:libfoo"]);
+    assert_eq!(index.format, 2);
+    assert_eq!(
+        index.packages[0].depends_raw.as_ref().unwrap(),
+        &vec!["libc6".to_string(), "libfoo".to_string()]
+    );
+    assert_eq!(
+        index.packages[0].provides.as_ref().unwrap(),
+        &vec!["hello=1.0-1".to_string(), "libhello.so=1-64".to_string()]
+    );
 
     for entry in fs::read_dir(&repo_dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
@@ -195,8 +215,6 @@ fn abi_guard_blocks_bad_elf_from_entering_repo() {
     let mirror = temp.path().join("mirror");
     fs::create_dir_all(&mirror).unwrap();
     let repo_dir = temp.path().join("repo");
-    let deps_map = temp.path().join("deps_map.toml");
-    fs::write(&deps_map, "[mappings]\n").unwrap();
 
     let filename = "bad-abi-3.0-1-x86_64.pkg.tar.zst";
     let bad_elf_bytes = bad_elf();
@@ -217,7 +235,7 @@ fn abi_guard_blocks_bad_elf_from_entering_repo() {
         )],
     );
 
-    let report = sync::sync_mirror(mirror.to_str().unwrap(), &repo_dir, &deps_map).unwrap();
+    let report = sync::sync_mirror(mirror.to_str().unwrap(), &repo_dir).unwrap();
 
     assert_eq!(report.synced, 0);
     assert_eq!(report.skipped_abi, 1);
@@ -251,6 +269,7 @@ fn cli_sync_all_reads_mirrors_config_and_stays_quiet_without_tty() {
                 filename,
                 &sha256(&package),
                 &["glibc"],
+                &[],
             ),
         )],
     );
@@ -287,4 +306,88 @@ fn cli_sync_all_reads_mirrors_config_and_stays_quiet_without_tty() {
     );
     assert!(repo_dir.join(filename).is_file());
     assert!(repo_dir.join("xrpkg-repo.toml").is_file());
+}
+
+#[test]
+fn resync_replaces_arch_entries_and_removes_deleted_packages() {
+    common::isolate_cache();
+    let temp = TempDir::new().unwrap();
+    let first_mirror = temp.path().join("mirror-first");
+    let second_mirror = temp.path().join("mirror-second");
+    fs::create_dir_all(&first_mirror).unwrap();
+    fs::create_dir_all(&second_mirror).unwrap();
+    let repo_dir = temp.path().join("repo");
+
+    let a_filename = "pkg-a-1.0-1-x86_64.pkg.tar.zst";
+    let b_filename = "pkg-b-1.0-1-x86_64.pkg.tar.zst";
+    let a_old = arch_package("pkg-a", "1.0-1", &[], &[("usr/bin/a", b"#!/bin/sh\n")]);
+    let b_package = arch_package("pkg-b", "1.0-1", &[], &[("usr/bin/b", b"#!/bin/sh\n")]);
+    fs::write(first_mirror.join(a_filename), &a_old).unwrap();
+    fs::write(first_mirror.join(b_filename), &b_package).unwrap();
+    write_core_db(
+        &first_mirror.join("core.db"),
+        &[
+            (
+                "pkg-a-1.0-1",
+                desc(
+                    "pkg-a",
+                    "1.0-1",
+                    a_filename,
+                    &sha256(&a_old),
+                    &[],
+                    &["libold.so=1-64"],
+                ),
+            ),
+            (
+                "pkg-b-1.0-1",
+                desc("pkg-b", "1.0-1", b_filename, &sha256(&b_package), &[], &[]),
+            ),
+        ],
+    );
+
+    sync::sync_mirror_with_options(
+        first_mirror.to_str().unwrap(),
+        &repo_dir,
+        &sync::SyncOptions { jobs: 1 },
+    )
+    .unwrap();
+    let index: RepoIndex =
+        toml::from_str(&fs::read_to_string(repo_dir.join("xrpkg-repo.toml")).unwrap()).unwrap();
+    assert_eq!(index.packages.len(), 2);
+
+    // 第二次镜像只保留 pkg-a，并替换它的 provides/depends_raw。
+    let a_new = arch_package("pkg-a", "1.0-1", &[], &[("usr/bin/a2", b"#!/bin/sh\n")]);
+    fs::write(second_mirror.join(a_filename), &a_new).unwrap();
+    write_core_db(
+        &second_mirror.join("core.db"),
+        &[(
+            "pkg-a-1.0-1",
+            desc(
+                "pkg-a",
+                "1.0-1",
+                a_filename,
+                &sha256(&a_new),
+                &[],
+                &["libnew.so=2-64"],
+            ),
+        )],
+    );
+
+    sync::sync_mirror_with_options(
+        second_mirror.to_str().unwrap(),
+        &repo_dir,
+        &sync::SyncOptions { jobs: 1 },
+    )
+    .unwrap();
+    let index: RepoIndex =
+        toml::from_str(&fs::read_to_string(repo_dir.join("xrpkg-repo.toml")).unwrap()).unwrap();
+    assert_eq!(index.format, 2);
+    assert_eq!(index.packages.len(), 1, "被删除的 Arch 包应从索引消失");
+    let package = &index.packages[0];
+    assert_eq!(package.name, "pkg-a");
+    assert_eq!(
+        package.provides.as_ref().unwrap(),
+        &vec!["libnew.so=2-64".to_string()]
+    );
+    assert_eq!(package.depends_raw.as_ref().unwrap(), &Vec::<String>::new());
 }

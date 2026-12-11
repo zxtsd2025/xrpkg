@@ -313,3 +313,85 @@ fn install_pkg_equals_version_requires_allow_downgrade() {
         "1.0"
     );
 }
+
+#[test]
+fn repo_add_upgrades_v1_native_entries_to_v2() {
+    common::isolate_cache();
+    let temp = TempDir::new().unwrap();
+    let repo_dir = temp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let a = build_fixture(&temp, "a", "1.0", &[]);
+    fs::write(
+        repo_dir.join("xrpkg-repo.toml"),
+        r#"format = 1
+name = "repo"
+arch = "x86_64"
+
+[[packages]]
+name = "b"
+version = "1.0"
+requires = []
+filename = "b-1.0.xpkg"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+"#,
+    )
+    .unwrap();
+
+    let index = repo::repo_add(&repo_dir, &a).unwrap();
+
+    assert_eq!(index.format, 2);
+    let names = index
+        .packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["a", "b"]);
+}
+
+#[test]
+fn repo_add_drops_v1_arch_entries_with_warning() {
+    common::isolate_cache();
+    let temp = TempDir::new().unwrap();
+    let repo_dir = temp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let a = build_fixture(&temp, "a", "1.0", &[]);
+    fs::write(
+        repo_dir.join("xrpkg-repo.toml"),
+        r#"format = 1
+name = "repo"
+arch = "x86_64"
+
+[[packages]]
+name = "old-arch"
+version = "1.0-1"
+requires = []
+filename = "old-arch-1.0-1-x86_64.pkg.tar.zst"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+origin = "arch"
+"#,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_xrpkg"))
+        .args(["repo-add", repo_dir.to_str().unwrap(), a.to_str().unwrap()])
+        .env("XRPKG_ASCII", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("v1"), "{stderr}");
+    assert!(stderr.contains("Arch"), "{stderr}");
+    assert!(stderr.contains("sync"), "{stderr}");
+
+    let text = fs::read_to_string(repo_dir.join("xrpkg-repo.toml")).unwrap();
+    let index: repo::RepoIndex = toml::from_str(&text).unwrap();
+    assert_eq!(index.format, 2);
+    assert_eq!(index.packages.len(), 1);
+    assert_eq!(index.packages[0].name, "a");
+}

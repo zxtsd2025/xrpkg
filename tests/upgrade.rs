@@ -149,7 +149,11 @@ fn upgrades_files_hooks_and_removes_obsolete_files() {
 
     let installed = db.list_installed().unwrap();
     assert_eq!(installed[0].version_raw, "2.0");
-    assert_eq!(db.list_files("pkg-a").unwrap(), ["bin/a", "bin/new"]);
+    assert_eq!(
+        db.list_files(xrpkg::ecosystem::Ecosystem::Native, "pkg-a")
+            .unwrap(),
+        ["bin/a", "bin/new"]
+    );
 }
 
 #[test]
@@ -182,6 +186,7 @@ fn corrupted_new_archive_leaves_old_version_untouched() {
 fn latest_resolver_selects_the_newer_version() {
     common::isolate_cache();
     let installed = InstalledPackage {
+        ecosystem: xrpkg::ecosystem::Ecosystem::Native,
         name: "pkg-a".to_string(),
         version: Version::parse("1.0").unwrap(),
         version_raw: "1.0".to_string(),
@@ -269,7 +274,11 @@ fn explicit_downgrade_replaces_files_and_removes_newer_only_files() {
     assert!(rootfs.join("bin/only1").is_file());
     assert!(!rootfs.join("bin/only2").exists());
     assert_eq!(db.list_installed().unwrap()[0].version_raw, "1.0");
-    assert_eq!(db.list_files("pkg-a").unwrap(), ["bin/a", "bin/only1"]);
+    assert_eq!(
+        db.list_files(xrpkg::ecosystem::Ecosystem::Native, "pkg-a")
+            .unwrap(),
+        ["bin/a", "bin/only1"]
+    );
     assert!(rootfs.join("etc/pre_upgrade.txt").is_file());
     assert!(rootfs.join("etc/post_upgrade.txt").is_file());
 }

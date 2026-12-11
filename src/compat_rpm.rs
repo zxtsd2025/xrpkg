@@ -9,10 +9,13 @@ use std::path::{Path, PathBuf};
 
 use rpm::{FileType, Package, PackageMetadata};
 
-use crate::capability::Capability;
-use crate::deps_map::DependencyMapper;
+use crate::ecosystem::{
+    parse_rpm_provide, parse_rpm_requirement, Ecosystem, ProvidedCapability, ProvidedSpec,
+    Requirement,
+};
 use crate::fs_meta::{self, EntryMetadata};
 use crate::hooks::{HookScript, POST_INSTALL, POST_REMOVE, PRE_INSTALL, PRE_REMOVE};
+use crate::provides;
 use crate::rpm_caps;
 use crate::xpkg::{create_symlink, ensure_directory, sanitize_relative, write_file, Rootfs};
 
@@ -28,17 +31,53 @@ pub struct RpmMetadata {
     pub epoch: Option<u32>,
     /// 保持 RPM 原始依赖字符串，例如 `libc.so.6()(64bit)`。
     pub requires: Vec<String>,
+    pub provides: Vec<String>,
+    /// M1 只保存，不改变冲突处理。
+    pub conflicts: Vec<String>,
+    pub obsoletes: Vec<String>,
 }
 
 impl RpmMetadata {
-    /// 把 RPM Requires 翻译成内部 Capability；rpmlib 是 RPM 自身能力，跳过。
-    pub fn mapped_requirements(&self, mapper: &DependencyMapper) -> Result<Vec<Capability>, Error> {
-        self.requires
-            .iter()
-            .filter(|requirement| !requirement.starts_with("rpmlib("))
-            .map(|requirement| mapper.map_capability(requirement))
-            .collect()
+    /// 结构化 RPM 需求；rich deps 会报错。
+    pub fn requirements(&self) -> Result<Vec<Requirement>, Error> {
+        let mut requirements = Vec::new();
+        for raw in &self.requires {
+            if let Some(requirement) = parse_rpm_requirement(raw)? {
+                requirements.push(requirement);
+            }
+        }
+        Ok(requirements)
     }
+
+    /// RPM Provides 的结构化提供。
+    pub fn provided_specs(&self) -> Result<Vec<ProvidedSpec>, Error> {
+        let mut specs = Vec::new();
+        for raw in &self.provides {
+            if let Some(spec) = parse_rpm_provide(raw)? {
+                specs.push(spec);
+            }
+        }
+        Ok(specs)
+    }
+
+    /// 包自身 + RPM Provides。
+    pub fn provided_capabilities(&self) -> Result<Vec<ProvidedCapability>, Error> {
+        Ok(provides::metadata_provides(
+            Ecosystem::Rpm,
+            &self.name,
+            &format_version(self),
+            &self.provided_specs()?,
+        ))
+    }
+}
+
+/// 组合 RPM 的 epoch:version-release。
+fn format_version(metadata: &RpmMetadata) -> String {
+    let epoch = metadata
+        .epoch
+        .map(|epoch| format!("{epoch}:"))
+        .unwrap_or_default();
+    format!("{epoch}{}-{}", metadata.version, metadata.release)
 }
 
 /// 读取 RPM 的 %pre/%post/%preun/%postun scriptlet。
@@ -94,6 +133,24 @@ pub fn parse_rpm_metadata(rpm_path: &Path) -> Result<RpmMetadata, Error> {
         .iter()
         .map(ToString::to_string)
         .collect();
+    let provides = metadata
+        .get_provides()
+        .map_err(|error| format!("读取 RPM Provides 失败: {error}"))?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let conflicts = metadata
+        .get_conflicts()
+        .map_err(|error| format!("读取 RPM Conflicts 失败: {error}"))?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let obsoletes = metadata
+        .get_obsoletes()
+        .map_err(|error| format!("读取 RPM Obsoletes 失败: {error}"))?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
 
     Ok(RpmMetadata {
         name,
@@ -101,6 +158,9 @@ pub fn parse_rpm_metadata(rpm_path: &Path) -> Result<RpmMetadata, Error> {
         release,
         epoch,
         requires,
+        provides,
+        conflicts,
+        obsoletes,
     })
 }
 

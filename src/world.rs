@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 use crate::builder::{self, BuildOptions};
 use crate::capability::Version;
+use crate::ecosystem::Ecosystem;
 use crate::installer;
 use crate::solver::SelectedPackage;
 use crate::state::LocalDb;
@@ -232,7 +233,11 @@ pub fn build_world(
             return Err(message);
         }
 
-        let installed = db.list_installed()?;
+        let installed = db
+            .list_installed()?
+            .into_iter()
+            .filter(|package| package.ecosystem == Ecosystem::Native)
+            .collect::<Vec<_>>();
         if installed
             .iter()
             .any(|package| package.name == identity.name && package.version == version)

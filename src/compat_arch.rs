@@ -9,10 +9,12 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use crate::abi::AbiGuard;
-use crate::capability::Capability;
-use crate::deps_map::DependencyMapper;
+use crate::ecosystem::{
+    parse_arch_provide, parse_arch_requirement, ProvidedCapability, ProvidedSpec, Requirement,
+};
 use crate::fs_meta::{self, EntryMetadata};
 use crate::hooks::{HookScript, POST_INSTALL, POST_REMOVE, PRE_INSTALL, PRE_REMOVE};
+use crate::provides;
 use crate::xpkg::{
     create_hard_link, create_symlink, ensure_directory_with_metadata, sanitize_relative,
     write_file, Rootfs,
@@ -27,15 +29,37 @@ pub struct ArchMetadata {
     pub pkgname: String,
     pub pkgver: String,
     pub depends: Vec<String>,
+    pub provides: Vec<String>,
+    /// M1 只保存，不改变冲突处理。
+    pub conflicts: Vec<String>,
+    pub replaces: Vec<String>,
 }
 
 impl ArchMetadata {
-    /// 把 Arch depend 翻译成内部 Capability。
-    pub fn mapped_requirements(&self, mapper: &DependencyMapper) -> Result<Vec<Capability>, Error> {
+    /// 结构化 Arch 需求。
+    pub fn requirements(&self) -> Result<Vec<Requirement>, Error> {
         self.depends
             .iter()
-            .map(|dependency| mapper.map_capability(dependency))
+            .map(|dependency| parse_arch_requirement(dependency))
             .collect()
+    }
+
+    /// 解析 `.PKGINFO` 的 provides。
+    pub fn provided_specs(&self) -> Result<Vec<ProvidedSpec>, Error> {
+        self.provides
+            .iter()
+            .map(|provide| parse_arch_provide(provide))
+            .collect()
+    }
+
+    /// 包自身 + `.PKGINFO` provides。
+    pub fn provided_capabilities(&self) -> Result<Vec<ProvidedCapability>, Error> {
+        Ok(provides::metadata_provides(
+            crate::ecosystem::Ecosystem::Arch,
+            &self.pkgname,
+            &self.pkgver,
+            &self.provided_specs()?,
+        ))
     }
 }
 
@@ -286,6 +310,9 @@ fn parse_pkg_info_text(text: &str) -> Result<ArchMetadata, Error> {
     let mut pkgname = None;
     let mut pkgver = None;
     let mut depends = Vec::new();
+    let mut provides = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut replaces = Vec::new();
 
     for line in text.lines() {
         let line = line.trim();
@@ -301,6 +328,9 @@ fn parse_pkg_info_text(text: &str) -> Result<ArchMetadata, Error> {
             "pkgname" => pkgname = Some(value.to_string()),
             "pkgver" => pkgver = Some(value.to_string()),
             "depend" => depends.push(value.to_string()),
+            "provides" => provides.push(value.to_string()),
+            "conflict" => conflicts.push(value.to_string()),
+            "replaces" => replaces.push(value.to_string()),
             _ => {}
         }
     }
@@ -316,6 +346,9 @@ fn parse_pkg_info_text(text: &str) -> Result<ArchMetadata, Error> {
         pkgname,
         pkgver,
         depends,
+        provides,
+        conflicts,
+        replaces,
     })
 }
 

@@ -17,10 +17,13 @@ use deb822_lossless::Deb822;
 use flate2::read::GzDecoder;
 use liblzma::read::XzDecoder;
 
-use crate::capability::Capability;
-use crate::deps_map::DependencyMapper;
+use crate::ecosystem::{
+    parse_deb_provides, parse_deb_requirements, Ecosystem, ProvidedCapability, ProvidedSpec,
+    Requirement,
+};
 use crate::fs_meta::{self, EntryMetadata};
 use crate::hooks::{HookScript, POST_INSTALL, POST_REMOVE, PRE_INSTALL, PRE_REMOVE};
+use crate::provides;
 use crate::xpkg::{
     create_symlink, ensure_directory_with_metadata, sanitize_relative, write_file, Rootfs,
 };
@@ -34,29 +37,41 @@ pub struct DebMetadata {
     pub package: String,
     pub version: String,
     pub depends: Option<String>,
+    pub pre_depends: Option<String>,
+    pub provides: Option<String>,
+    /// M1 只保存，不改变冲突处理。
+    pub conflicts: Option<String>,
 }
 
 impl DebMetadata {
-    /// 把 Debian Depends 翻译成内部 Capability。
-    ///
-    /// 逗号表示 AND；`|` 的替代依赖本阶段取第一个可映射项。
-    pub fn mapped_requirements(&self, mapper: &DependencyMapper) -> Result<Vec<Capability>, Error> {
-        let Some(depends) = &self.depends else {
-            return Ok(Vec::new());
-        };
-
+    /// Depends + Pre-Depends 的结构化需求。
+    pub fn requirements(&self) -> Result<Vec<Requirement>, Error> {
         let mut requirements = Vec::new();
-        for group in depends.split(',') {
-            let Some(first_alternative) = group.split('|').next() else {
-                continue;
-            };
-            let first_alternative = first_alternative.trim();
-            if first_alternative.is_empty() {
-                continue;
-            }
-            requirements.push(mapper.map_capability(first_alternative)?);
+        for field in [self.depends.as_deref(), self.pre_depends.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            requirements.extend(parse_deb_requirements(field)?);
         }
         Ok(requirements)
+    }
+
+    /// Debian `Provides` 虚拟包。
+    pub fn provided_specs(&self) -> Result<Vec<ProvidedSpec>, Error> {
+        match &self.provides {
+            Some(field) => parse_deb_provides(field),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// 包自身 + control 的 Provides。
+    pub fn provided_capabilities(&self) -> Result<Vec<ProvidedCapability>, Error> {
+        Ok(provides::metadata_provides(
+            Ecosystem::Deb,
+            &self.package,
+            &self.version,
+            &self.provided_specs()?,
+        ))
     }
 }
 
@@ -304,15 +319,24 @@ fn parse_control(text: &str) -> Result<DebMetadata, Error> {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "Debian control 缺少 Version 字段".to_string())?;
-    let depends = paragraph
-        .get("Depends")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let field = |name: &str| {
+        paragraph
+            .get(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let depends = field("Depends");
+    let pre_depends = field("Pre-Depends");
+    let provides = field("Provides");
+    let conflicts = field("Conflicts");
 
     Ok(DebMetadata {
         package,
         version,
         depends,
+        pre_depends,
+        provides,
+        conflicts,
     })
 }
 

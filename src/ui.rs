@@ -247,6 +247,52 @@ impl Ui {
         }
     }
 
+    /// 打印四列表格；用于展示 (ecosystem, name, version, origin)。
+    pub fn table4(&self, headers: [&str; 4], rows: &[[String; 4]]) {
+        if rows.is_empty() {
+            self.note(self.t("(none)", "(无)"));
+            return;
+        }
+        let mut widths = [
+            display_width(headers[0]),
+            display_width(headers[1]),
+            display_width(headers[2]),
+            display_width(headers[3]),
+        ];
+        for row in rows {
+            for (index, cell) in row.iter().enumerate() {
+                widths[index] = widths[index].max(display_width(cell));
+            }
+        }
+        widths[0] = widths[0].max(10);
+        widths[1] = widths[1].max(12);
+        widths[2] = widths[2].max(7);
+        let header = format!(
+            "  {}  {}  {}  {}",
+            pad(headers[0], widths[0]),
+            pad(headers[1], widths[1]),
+            pad(headers[2], widths[2]),
+            pad(headers[3], widths[3])
+        );
+        println!("{}", self.paint_stdout("1", &self.safe(&header)));
+        println!(
+            "  {}  {}  {}  {}",
+            "-".repeat(widths[0]),
+            "-".repeat(widths[1]),
+            "-".repeat(widths[2]),
+            "-".repeat(widths[3])
+        );
+        for row in rows {
+            println!(
+                "  {}  {}  {}  {}",
+                self.safe(&pad(&row[0], widths[0])),
+                self.safe(&pad(&row[1], widths[1])),
+                self.safe(&pad(&row[2], widths[2])),
+                self.safe(&pad(&row[3], widths[3]))
+            );
+        }
+    }
+
     /// 打印两列表格；用于安装计划等不需要 origin 的场景。
     pub fn table2(&self, headers: [&str; 2], rows: &[[String; 2]]) {
         if rows.is_empty() {
@@ -333,10 +379,14 @@ impl Ui {
         println!("  --no-deps                Skip dependency preflight");
         println!("  --allow-downgrade        Allow version downgrade");
         println!("  --prefer-arch            Prefer Arch compatibility packages");
+        println!("  --allow-cross-ecosystem-soname  Allow non-native soname providers");
+        println!("  --allow-cross-ecosystem-files   Allow non-native file-path providers");
+        println!("  --no-native-baseline     Disable native soname/file fallback");
         println!("  --key <gpg-key>          Signing key for repo-add");
         println!("  --deb/--rpm/--arch <f>   Install a local compatibility package");
         println!("  --build <recipe>         Build and install one recipe");
         println!("  --remove <package>       Remove a package");
+        println!("  --origin <eco>           Ecosystem for remove: native/arch/deb/rpm");
         println!("  -h, --help               Show this help");
         println!("  -V, --version            Show version");
         println!();
@@ -379,10 +429,14 @@ impl Ui {
         println!("  --no-deps                跳过依赖预检");
         println!("  --allow-downgrade        允许版本降级");
         println!("  --prefer-arch            优先 Arch 兼容包");
+        println!("  --allow-cross-ecosystem-soname  允许非 native 包提供 soname");
+        println!("  --allow-cross-ecosystem-files   允许非 native 包提供文件路径");
+        println!("  --no-native-baseline     关闭 native soname/文件路径兜底");
         println!("  --key <gpg-key>          repo-add 签名密钥");
         println!("  --deb/--rpm/--arch <f>   安装本地兼容包");
         println!("  --build <配方>           构建并安装单个配方");
         println!("  --remove <包名>          卸载包");
+        println!("  --origin <生态>          remove 的生态: native/arch/deb/rpm");
         println!("  -h, --help               显示帮助");
         println!("  -V, --version            显示版本");
         println!();
@@ -528,6 +582,11 @@ pub fn blank() {
 /// 打印三列表格。
 pub fn table(headers: [&str; 3], rows: &[[String; 3]]) {
     ui().table(headers, rows);
+}
+
+/// 打印四列表格。
+pub fn table4(headers: [&str; 4], rows: &[[String; 4]]) {
+    ui().table4(headers, rows);
 }
 
 /// 打印两列表格。

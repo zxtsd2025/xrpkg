@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::ecosystem::Ecosystem;
 use crate::hooks::{self, POST_REMOVE, PRE_REMOVE};
 use crate::state::LocalDb;
 use crate::transaction::{self, Transaction};
@@ -23,22 +24,23 @@ pub struct RemoveReport {
 pub fn remove_package(
     db: &mut LocalDb,
     rootfs: &Rootfs,
+    ecosystem: Ecosystem,
     package_name: &str,
     no_hooks: bool,
 ) -> Result<RemoveReport, String> {
     if package_name.is_empty() {
         return Err("包名不能为空".to_string());
     }
-    if !db.package_exists(package_name)? {
-        return Err(format!("包 `{package_name}` 未安装"));
+    if !db.package_exists(ecosystem, package_name)? {
+        return Err(format!("包 `{ecosystem}:{package_name}` 未安装"));
     }
 
-    let files = db.list_files(package_name)?;
-    let hooks = db.list_hooks(package_name)?;
+    let files = db.list_files(ecosystem, package_name)?;
+    let hooks = db.list_hooks(ecosystem, package_name)?;
     let version = db
         .list_installed()?
         .into_iter()
-        .find(|package| package.name == package_name)
+        .find(|package| package.ecosystem == ecosystem && package.name == package_name)
         .map(|package| package.version_raw)
         .unwrap_or_default();
 
@@ -47,7 +49,7 @@ pub fn remove_package(
     let mut owned = 0usize;
     let mut present = 0usize;
     for file in &files {
-        if db.file_claimed_by_other(package_name, file)? {
+        if db.file_claimed_by_other(ecosystem, package_name, file)? {
             continue;
         }
         owned += 1;
@@ -80,7 +82,7 @@ pub fn remove_package(
         let relative = sanitize_relative(Path::new(file))
             .map_err(|error| format!("数据库中的文件路径 `{file}` 非法: {error}"))?;
 
-        if db.file_claimed_by_other(package_name, file)? {
+        if db.file_claimed_by_other(ecosystem, package_name, file)? {
             report.skipped_shared += 1;
             continue;
         }
@@ -112,7 +114,7 @@ pub fn remove_package(
     }
 
     // 文件和 post_remove 全部成功后才删除数据库记录；数据库失败则恢复快照。
-    if let Err(error) = db.remove_package_records(package_name) {
+    if let Err(error) = db.remove_package_records(ecosystem, package_name) {
         let rollback = transaction.rollback();
         return Err(join_rollback(error, rollback));
     }

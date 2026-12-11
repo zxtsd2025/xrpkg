@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use xrpkg::builder::build_package;
 use xrpkg::capability::Version;
+use xrpkg::ecosystem::Ecosystem;
 use xrpkg::installer::install_changes;
 use xrpkg::solver::SelectedPackage;
 use xrpkg::state::LocalDb;
@@ -60,10 +61,10 @@ fn install_one(temp: &TempDir, name: &str, archive: &Path, no_hooks: bool) -> Re
     let result = install_changes(&mut db, &changes, &archives, &rootfs, no_hooks, false);
     if result.is_ok() {
         assert!(db
-            .list_files(name)
+            .list_files(Ecosystem::Native, name)
             .unwrap()
             .contains(&format!("usr/share/hook-test/{name}.txt")));
-        assert!(!db.list_hooks(name).unwrap().is_empty());
+        assert!(!db.list_hooks(Ecosystem::Native, name).unwrap().is_empty());
     } else {
         assert!(db.list_installed().unwrap().is_empty());
     }
@@ -164,10 +165,15 @@ post_remove = "hook-remove-post.sh"
     }];
     let rootfs_path = temp.path().join("rootfs-hook-remove");
     install_changes(&mut db, &changes, &archives, &rootfs_path, true, false).unwrap();
-    assert!(db.list_hooks("hook-remove").unwrap().len() == 2);
+    assert!(
+        db.list_hooks(Ecosystem::Native, "hook-remove")
+            .unwrap()
+            .len()
+            == 2
+    );
 
     let rootfs = xrpkg::xpkg::Rootfs::prepare(&rootfs_path).unwrap();
-    remove_package(&mut db, &rootfs, "hook-remove", false).unwrap();
+    remove_package(&mut db, &rootfs, Ecosystem::Native, "hook-remove", false).unwrap();
 
     assert_eq!(
         fs::read_to_string(rootfs_path.join("etc/pre-remove.txt")).unwrap(),

@@ -112,6 +112,7 @@ fn resolvo_reports_a_missing_root_package() {
 
 fn installed(name: &str, version_input: &str) -> InstalledPackage {
     InstalledPackage {
+        ecosystem: xrpkg::ecosystem::Ecosystem::Native,
         name: name.to_string(),
         version: version(version_input),
         version_raw: version_input.to_string(),

@@ -11,12 +11,14 @@ use xrpkg::compat_arch;
 use xrpkg::compat_deb;
 use xrpkg::compat_rpm;
 use xrpkg::deps_map::{default_config_path, DependencyMapper};
+use xrpkg::ecosystem::{parse_arch_requirement, Ecosystem, ProvidedCapability, Requirement};
 use xrpkg::hooks::{self, HookScript, POST_INSTALL, PRE_INSTALL, PRE_REMOVE};
 use xrpkg::installer;
 use xrpkg::lock::ProcessLock;
 use xrpkg::metadata::load_repository;
 use xrpkg::mirrors;
-use xrpkg::repo;
+use xrpkg::provides::{self, ProviderPolicy, ProvidesIndex, ResolveContext};
+use xrpkg::repo::{self, RepoPackage};
 use xrpkg::resolvo_solver::{self, incremental_plan};
 use xrpkg::sign;
 use xrpkg::solver::{Package, SelectedPackage};
@@ -70,6 +72,8 @@ struct Cli {
     arch: Option<PathBuf>,
     build: Option<PathBuf>,
     remove: Option<String>,
+    /// `remove --origin`：同名跨生态时指定要卸载的身份。
+    origin: Option<Ecosystem>,
     repo_add: Option<(PathBuf, PathBuf)>,
     repo_add_key: Option<String>,
     repo_sign: Option<(String, PathBuf)>,
@@ -89,6 +93,12 @@ struct Cli {
     allow_downgrade: bool,
     no_sandbox: bool,
     no_deps: bool,
+    /// 允许非 native 包跨生态满足 soname（默认关闭）。
+    allow_cross_ecosystem_soname: bool,
+    /// 允许非 native 包跨生态满足文件路径（默认关闭）。
+    allow_cross_ecosystem_files: bool,
+    /// 关闭 native provider 对 soname/文件路径的跨生态兜底。
+    no_native_baseline: bool,
     jobs: Option<usize>,
     init: bool,
     build_world: bool,
@@ -207,6 +217,17 @@ fn parse_install_request(input: &str) -> Result<(String, Option<Version>), Strin
     Ok((name.to_string(), Some(version)))
 }
 
+/// 判断 `--root` 是否指向宿主根 `/`。
+///
+/// 先保留字面量检查，再对已存在的路径做规范化；`/./`、`//` 等写法也会
+/// 被识别为宿主根，避免绕过安装目标保护。
+fn is_host_root(path: &Path) -> bool {
+    if path == Path::new("/") {
+        return true;
+    }
+    matches!(path.canonicalize(), Ok(canonical) if canonical == Path::new("/"))
+}
+
 /// 返回 `--db` 指定的数据库；否则根据二进制位置选择项目库或系统库。
 fn database_path(project_root: &Path, cli: &Cli) -> PathBuf {
     if let Some(db) = &cli.db {
@@ -244,6 +265,11 @@ fn resolve_mirrors_path(project_root: &Path, cli: &Cli) -> PathBuf {
 fn run() -> Result<(), String> {
     let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cli = parse_cli()?;
+    let policy = ProviderPolicy {
+        native_baseline: !cli.no_native_baseline,
+        cross_ecosystem_soname: cli.allow_cross_ecosystem_soname,
+        cross_ecosystem_files: cli.allow_cross_ecosystem_files,
+    };
 
     let foreign_count = usize::from(cli.deb.is_some())
         + usize::from(cli.rpm.is_some())
@@ -279,6 +305,43 @@ fn run() -> Result<(), String> {
     if action_count == 0 {
         ui::print_help();
         return Ok(());
+    }
+    let writes_root = cli.install.is_some()
+        || cli.build.is_some()
+        || cli.build_world
+        || cli.remove.is_some()
+        || cli.init
+        || foreign_count > 0;
+    if writes_root && is_host_root(&cli.rootfs) {
+        return Err(ui::pick(
+            "拒绝把宿主根目录 `/` 作为安装目标；请挂载目标分区后使用 `--root <挂载点>`",
+            "Refusing to use the host root `/` as the install target; mount the target partition and pass `--root <mountpoint>`",
+        ));
+    }
+    if !policy.native_baseline {
+        ui::warn(&ui::pick(
+            "已关闭 native baseline；native 不再为其他生态兜底 soname/文件路径",
+            "Native baseline disabled; native providers no longer satisfy another ecosystem's sonames or file paths",
+        ));
+    }
+    if policy.cross_ecosystem_soname || policy.cross_ecosystem_files {
+        let mut enabled = Vec::new();
+        if policy.cross_ecosystem_soname {
+            enabled.push("soname");
+        }
+        if policy.cross_ecosystem_files {
+            enabled.push("file");
+        }
+        ui::warn(&ui::pick(
+            format!(
+                "已放开跨生态 {} 匹配；不同发行版的 ABI/路径可能不兼容，混装后果自负",
+                enabled.join("/")
+            ),
+            format!(
+                "Cross-ecosystem {} matching enabled; ABIs/paths from different distributions may be incompatible",
+                enabled.join("/")
+            ),
+        ));
     }
 
     // 会写目标 Rootfs 或数据库的命令先拿排他锁；只读命令不加锁。
@@ -341,14 +404,13 @@ fn run() -> Result<(), String> {
             .repo_dir
             .clone()
             .unwrap_or_else(|| project_root.join("repo"));
-        let deps_map = default_config_path(project_root);
         if cli.sync_all {
             for mirror in mirrors::load(&mirrors_path)? {
                 ui::phase(&ui::pick(
                     format!("同步镜像 {}: {}", mirror.name, mirror.url),
                     format!("Syncing mirror {}: {}", mirror.name, mirror.url),
                 ));
-                sync::sync_mirror_with_options(&mirror.url, &repo_dir, &deps_map, &options)?;
+                sync::sync_mirror_with_options(&mirror.url, &repo_dir, &options)?;
             }
         } else if let Some(target) = &cli.sync {
             let url = if mirrors::is_direct_location(target) {
@@ -360,7 +422,7 @@ fn run() -> Result<(), String> {
                 format!("同步镜像: {url}"),
                 format!("Syncing mirror: {url}"),
             ));
-            sync::sync_mirror_with_options(&url, &repo_dir, &deps_map, &options)?;
+            sync::sync_mirror_with_options(&url, &repo_dir, &options)?;
         }
         return Ok(());
     }
@@ -486,7 +548,9 @@ fn run() -> Result<(), String> {
                     &packages,
                     &installed,
                     &mapper,
+                    policy,
                     cli.no_hooks,
+                    cli.no_deps,
                 )?;
             } else if package_name.ends_with(".rpm") {
                 install_rpm(
@@ -496,7 +560,9 @@ fn run() -> Result<(), String> {
                     &packages,
                     &installed,
                     &mapper,
+                    policy,
                     cli.no_hooks,
+                    cli.no_deps,
                 )?;
             } else if package_name.ends_with(".pkg.tar.zst") {
                 install_arch(
@@ -506,6 +572,9 @@ fn run() -> Result<(), String> {
                     &packages,
                     &installed,
                     &mapper,
+                    policy,
+                    &[],
+                    &[],
                     cli.no_hooks,
                     cli.no_deps,
                 )?;
@@ -563,6 +632,9 @@ fn run() -> Result<(), String> {
                 &packages,
                 &installed,
                 &mapper,
+                policy,
+                &download.repository,
+                &download.depends_raw,
                 cli.no_hooks,
                 cli.no_deps,
             )?;
@@ -572,15 +644,17 @@ fn run() -> Result<(), String> {
 
     if let Some(package_name) = &cli.remove {
         let mut db = LocalDb::open(database_path(project_root, &cli))?;
+        let (ecosystem, display_name) = resolve_remove_target(&db, package_name, cli.origin)?;
         let rootfs = Rootfs::prepare(&cli.rootfs)?;
-        let report = uninstall::remove_package(&mut db, &rootfs, package_name, cli.no_hooks)?;
+        let report =
+            uninstall::remove_package(&mut db, &rootfs, ecosystem, package_name, cli.no_hooks)?;
         ui::phase(&ui::pick(
-            format!("卸载 {package_name}"),
-            format!("Removing {package_name}"),
+            format!("卸载 {display_name}"),
+            format!("Removing {display_name}"),
         ));
         ui::ok(&ui::pick(
-            format!("卸载完成: {package_name}"),
-            format!("Removal complete: {package_name}"),
+            format!("卸载完成: {display_name}"),
+            format!("Removal complete: {display_name}"),
         ));
         ui::note(&ui::pick(
             format!("删除文件: {}", report.removed_files),
@@ -629,7 +703,9 @@ fn run() -> Result<(), String> {
                 &packages,
                 &installed,
                 &mapper,
+                policy,
                 cli.no_hooks,
+                cli.no_deps,
             )?;
         } else if let Some(rpm_path) = &cli.rpm {
             install_rpm(
@@ -639,7 +715,9 @@ fn run() -> Result<(), String> {
                 &packages,
                 &installed,
                 &mapper,
+                policy,
                 cli.no_hooks,
+                cli.no_deps,
             )?;
         } else if let Some(arch_path) = &cli.arch {
             install_arch(
@@ -649,6 +727,9 @@ fn run() -> Result<(), String> {
                 &packages,
                 &installed,
                 &mapper,
+                policy,
+                &[],
+                &[],
                 cli.no_hooks,
                 cli.no_deps,
             )?;
@@ -686,6 +767,10 @@ fn parse_cli() -> Result<Cli, String> {
     let mut allow_downgrade = false;
     let mut no_sandbox = false;
     let mut no_deps = false;
+    let mut allow_cross_ecosystem_soname = false;
+    let mut allow_cross_ecosystem_files = false;
+    let mut no_native_baseline = false;
+    let mut origin = None;
     let mut jobs = None;
     let mut init = false;
     let mut build_world = false;
@@ -744,6 +829,15 @@ fn parse_cli() -> Result<Cli, String> {
                 }
                 install = Some(arguments.remove(0));
             }
+            "remove" => {
+                if arguments.is_empty() {
+                    return Err(ui::pick(
+                        "用法: xrpkg remove <pkg_name> [--origin <native|arch|deb|rpm>]",
+                        "Usage: xrpkg remove <package> [--origin <native|arch|deb|rpm>]",
+                    ));
+                }
+                remove = Some(arguments.remove(0));
+            }
             "sync" => {
                 if arguments.is_empty() {
                     return Err(ui::pick(
@@ -796,6 +890,29 @@ fn parse_cli() -> Result<Cli, String> {
             "--all" => sync_all = true,
             "--no-sandbox" => no_sandbox = true,
             "--no-deps" => no_deps = true,
+            "--allow-cross-ecosystem-soname" => allow_cross_ecosystem_soname = true,
+            "--allow-cross-ecosystem-files" => allow_cross_ecosystem_files = true,
+            "--no-native-baseline" => no_native_baseline = true,
+            "--origin" => {
+                let value = arguments.next().ok_or_else(|| {
+                    ui::pick(
+                        "`--origin` 需要 native/arch/deb/rpm",
+                        "`--origin` requires native/arch/deb/rpm",
+                    )
+                })?;
+                origin = Some(match value.as_str() {
+                    "native" => Ecosystem::Native,
+                    "arch" => Ecosystem::Arch,
+                    "deb" => Ecosystem::Deb,
+                    "rpm" => Ecosystem::Rpm,
+                    _ => {
+                        return Err(ui::pick(
+                            format!("`--origin` 的值 `{value}` 非法；应为 native/arch/deb/rpm"),
+                            format!("Invalid `--origin` value `{value}`; expected native/arch/deb/rpm"),
+                        ))
+                    }
+                });
+            }
             "--help" | "-h" => help = true,
             "--version" | "-V" => version = true,
             "--jobs" => {
@@ -861,10 +978,10 @@ fn parse_cli() -> Result<Cli, String> {
             _ => {
                 return Err(ui::pick(
                     format!(
-                        "未知参数 `{argument}`；支持 init/install/update/clean/search/list/sync/repo-add/repo-sign/build-world 子命令，或 `--root <dir>`、`--build <recipe>`、`--remove <pkg>`、`--deb <file>`、`--rpm <file>`、`--arch <file>`、`--config <file>`、`--mirrors <file>`、`--repo-dir <dir>`、`--cache <dir>`、`--key <gpg-key>`、`--allow-downgrade`、`--prefer-arch`、`--jobs <n>`、`--no-sandbox`、`--no-deps` 和 `--no-hooks`"
+                        "未知参数 `{argument}`；支持 init/install/update/clean/search/list/sync/repo-add/repo-sign/build-world 子命令，或 `--root <dir>`、`--build <recipe>`、`--remove <pkg>`、`--origin <native|arch|deb|rpm>`、`--deb <file>`、`--rpm <file>`、`--arch <file>`、`--config <file>`、`--mirrors <file>`、`--repo-dir <dir>`、`--cache <dir>`、`--key <gpg-key>`、`--allow-downgrade`、`--prefer-arch`、`--jobs <n>`、`--no-sandbox`、`--no-deps`、`--allow-cross-ecosystem-soname`、`--allow-cross-ecosystem-files`、`--no-native-baseline` 和 `--no-hooks`"
                     ),
                     format!(
-                        "Unknown argument `{argument}`; use init/install/update/clean/search/list/sync/repo-add/repo-sign/build-world, or --root/--build/--remove/--deb/--rpm/--arch/--config/--mirrors/--repo-dir/--cache/--key/--allow-downgrade/--prefer-arch/--jobs/--no-sandbox/--no-deps/--no-hooks"
+                        "Unknown argument `{argument}`; use init/install/update/clean/search/list/sync/repo-add/repo-sign/build-world, or --root/--build/--remove/--origin/--deb/--rpm/--arch/--config/--mirrors/--repo-dir/--cache/--key/--allow-downgrade/--prefer-arch/--jobs/--no-sandbox/--no-deps/--allow-cross-ecosystem-soname/--allow-cross-ecosystem-files/--no-native-baseline/--no-hooks"
                     ),
                 ))
             }
@@ -878,6 +995,7 @@ fn parse_cli() -> Result<Cli, String> {
         arch,
         build,
         remove,
+        origin,
         repo_add,
         repo_add_key,
         repo_sign,
@@ -897,6 +1015,9 @@ fn parse_cli() -> Result<Cli, String> {
         allow_downgrade,
         no_sandbox,
         no_deps,
+        allow_cross_ecosystem_soname,
+        allow_cross_ecosystem_files,
+        no_native_baseline,
         jobs,
         init,
         build_world,
@@ -953,15 +1074,19 @@ fn build_and_install(
 }
 
 /// 将外部包的文件和 hooks 写入 native SQLite 数据库。
+#[allow(clippy::too_many_arguments)]
 fn commit_external_package(
     db: &mut LocalDb,
+    ecosystem: Ecosystem,
     name: &str,
     version_raw: &str,
     origin: &str,
     files: &[PathBuf],
     hooks: &[HookScript],
+    provides: Option<&[ProvidedCapability]>,
 ) -> Result<(), String> {
     let install = PackageInstall {
+        ecosystem,
         package: SelectedPackage {
             name: name.to_string(),
             version: Version::parse("0").expect("0 必定是合法版本"),
@@ -973,6 +1098,7 @@ fn commit_external_package(
             .map(|file| file.to_string_lossy().replace('\\', "/"))
             .collect(),
         hooks: hooks.to_vec(),
+        provides: provides.map(|provides| provides.to_vec()),
     };
     db.commit(&[install])
 }
@@ -993,13 +1119,14 @@ enum ExternalUpgrade {
 /// 查询外部包是否是升级；不执行任何 hook 或文件操作。
 fn find_external_upgrade(
     db: &LocalDb,
+    ecosystem: Ecosystem,
     package_name: &str,
     new_version_raw: &str,
 ) -> Result<ExternalUpgrade, String> {
     let Some(old) = db
         .list_installed()?
         .into_iter()
-        .find(|package| package.name == package_name)
+        .find(|package| package.ecosystem == ecosystem && package.name == package_name)
     else {
         return Ok(ExternalUpgrade::Fresh);
     };
@@ -1007,8 +1134,8 @@ fn find_external_upgrade(
         return Ok(ExternalUpgrade::AlreadyInstalled);
     }
     Ok(ExternalUpgrade::Upgrade(ExternalUpgradeData {
-        old_files: db.list_files(package_name)?,
-        old_hooks: db.list_hooks(package_name)?,
+        old_files: db.list_files(ecosystem, package_name)?,
+        old_hooks: db.list_hooks(ecosystem, package_name)?,
         old_version_raw: old.version_raw,
     }))
 }
@@ -1017,6 +1144,7 @@ fn find_external_upgrade(
 fn remove_external_obsolete(
     db: &LocalDb,
     transaction: &mut Transaction,
+    ecosystem: Ecosystem,
     package_name: &str,
     old_files: &[String],
     new_files: &[PathBuf],
@@ -1027,7 +1155,7 @@ fn remove_external_obsolete(
         .collect::<std::collections::BTreeSet<_>>();
     let mut removed = Vec::new();
     for file in old_files {
-        if new_files.contains(file) || db.file_claimed_by_other(package_name, file)? {
+        if new_files.contains(file) || db.file_claimed_by_other(ecosystem, package_name, file)? {
             continue;
         }
         let relative = xpkg::sanitize_relative(Path::new(file))
@@ -1045,11 +1173,13 @@ fn finish_external_install(
     db: &mut LocalDb,
     target: &Rootfs,
     staging: &Rootfs,
+    ecosystem: Ecosystem,
     name: &str,
     version_raw: &str,
     origin: &str,
     files: &[PathBuf],
     hooks: &[HookScript],
+    provides: Option<&[ProvidedCapability]>,
     old: Option<ExternalUpgradeData>,
     no_hooks: bool,
 ) -> Result<(), String> {
@@ -1077,7 +1207,7 @@ fn finish_external_install(
         xpkg::publish_files_txn(&mut transaction, staging, &publish_paths)?;
 
         let (removed, directories) = if let Some(old) = &old {
-            remove_external_obsolete(db, &mut transaction, name, &old.old_files, files)?
+            remove_external_obsolete(db, &mut transaction, ecosystem, name, &old.old_files, files)?
         } else {
             (Vec::new(), std::collections::BTreeSet::new())
         };
@@ -1086,7 +1216,16 @@ fn finish_external_install(
             run_external_hooks(hooks, POST_INSTALL, name, version_raw, target)?;
         }
 
-        commit_external_package(db, name, version_raw, origin, files, hooks)?;
+        commit_external_package(
+            db,
+            ecosystem,
+            name,
+            version_raw,
+            origin,
+            files,
+            hooks,
+            provides,
+        )?;
         Ok((removed, directories))
     })();
 
@@ -1127,6 +1266,112 @@ fn run_external_hooks(
     Ok(())
 }
 
+/// 把数据库中的 provides 转成索引。
+fn installed_provides_index(db: &LocalDb) -> Result<ProvidesIndex, String> {
+    Ok(ProvidesIndex::from_capabilities(db.list_provides()?))
+}
+
+/// 新本地兼容安装的依赖预检：provides + 已安装包名 + 已安装文件 + 别名 + 仓库候选。
+#[allow(clippy::too_many_arguments)]
+fn preflight_compat_requirements(
+    requirements: &[Requirement],
+    db: &LocalDb,
+    packages: &[Package],
+    installed: &[InstalledPackage],
+    local: &ProvidesIndex,
+    repository: &ProvidesIndex,
+    mapper: &DependencyMapper,
+    rootfs: &Path,
+    policy: ProviderPolicy,
+) -> Result<(), String> {
+    ui::phase(ui::t("Dependency preflight", "依赖预检"));
+    if requirements.is_empty() {
+        ui::note(ui::t("(none)", "(无)"));
+    } else {
+        for requirement in requirements {
+            ui::note(&requirement.to_string());
+        }
+    }
+
+    let installed_provides = installed_provides_index(db)?;
+    let file_owners = provides::FileOwners::from_installed(db.file_owners()?).with_rootfs(rootfs);
+    let context = ResolveContext {
+        installed_provides: &installed_provides,
+        local_provides: local,
+        repository_provides: repository,
+        file_owners: &file_owners,
+        installed_packages: installed,
+        candidates: packages,
+        aliases: mapper.aliases(),
+        policy,
+    };
+    let resolved = provides::resolve_requirements(&context, requirements)?;
+    for item in &resolved {
+        ui::note(&ui::pick(
+            format!("满足 {} -> {}", item.requirement, item.provider),
+            format!("Satisfied {} -> {}", item.requirement, item.provider),
+        ));
+    }
+    ui::ok(ui::t("Dependency preflight passed", "依赖预检通过"));
+    Ok(())
+}
+
+/// 提示 `--no-deps` 同时跳过预检和 DT_NEEDED 闭包。
+fn note_skip_compat_dependencies() {
+    ui::warn(&ui::pick(
+        "已跳过依赖预检与 DT_NEEDED 闭包校验（--no-deps）；ABI 守门仍然执行",
+        "Skipped dependency preflight and DT_NEEDED closure (--no-deps); the ABI guard still runs",
+    ));
+}
+
+/// 扫描暂存 ELF 的 provides，并合并元数据 provides。
+fn collect_staging_provides(
+    staging: &Rootfs,
+    ecosystem: Ecosystem,
+    package: &str,
+    metadata: Vec<ProvidedCapability>,
+) -> (ProvidesIndex, Vec<String>) {
+    let (elf, warnings) = provides::scan_elf_provides(staging.path(), ecosystem, package);
+    // ELF 条目在前：同 soname 去重时优先保留带文件路径的记录。
+    let mut all = elf;
+    all.extend(metadata);
+    let all = provides::dedup_provides(all);
+    (ProvidesIndex::from_capabilities(all), warnings)
+}
+
+/// 暂存目录内 DT_NEEDED 闭包校验；缺失时列出 soname 和需要它的文件。
+fn check_needed_closure(
+    staging: &Rootfs,
+    ecosystem: Ecosystem,
+    local: &ProvidesIndex,
+    db: &LocalDb,
+    policy: ProviderPolicy,
+) -> Result<(), String> {
+    let mut warnings = Vec::new();
+    let needed = provides::scan_elf_needed(staging.path(), &mut warnings);
+    for warning in warnings {
+        ui::warn(&warning);
+    }
+    let installed = installed_provides_index(db)?;
+    let missing = provides::missing_needed(&needed, ecosystem, local, &installed, &policy)?;
+    if missing.is_empty() {
+        ui::ok(ui::t(
+            "DT_NEEDED closure check passed",
+            "DT_NEEDED 闭包校验通过",
+        ));
+        Ok(())
+    } else {
+        Err(format!(
+            "DT_NEEDED 闭包校验失败，缺少 soname 提供者：
+{}",
+            missing.join(
+                "
+"
+            )
+        ))
+    }
+}
+
 /// 打印映射后的依赖并交给 resolvo 做可满足性预检。
 fn preflight_requirements(
     packages: &[Package],
@@ -1156,6 +1401,9 @@ fn install_arch(
     packages: &[Package],
     installed: &[InstalledPackage],
     mapper: &DependencyMapper,
+    policy: ProviderPolicy,
+    repository: &[RepoPackage],
+    repository_depends: &[String],
     no_hooks: bool,
     no_deps: bool,
 ) -> Result<(), String> {
@@ -1173,19 +1421,40 @@ fn install_arch(
         }
     }
 
+    let metadata_provides = metadata.provided_capabilities()?;
+    let repository_provides = provides::repository_provides(repository)?;
+    provides::backfill_installed_provides(db, rootfs_path)?;
     if no_deps {
-        ui::note(ui::t(
-            "Dependency preflight: skipped (--no-deps)",
-            "依赖预检: 跳过（--no-deps）",
-        ));
+        note_skip_compat_dependencies();
     } else {
-        let requirements = metadata.mapped_requirements(mapper)?;
-        preflight_requirements(packages, installed, &requirements)?;
+        let local = ProvidesIndex::from_capabilities(metadata_provides.clone());
+        // v2 仓库条目必须有 depends_raw（可为空列表）；本地 .pkg.tar.zst
+        // 没有仓库上下文时使用 .PKGINFO 的 depend。
+        let requirements = if repository.is_empty() {
+            metadata.requirements()?
+        } else {
+            repository_depends
+                .iter()
+                .map(|dependency| parse_arch_requirement(dependency))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        preflight_compat_requirements(
+            &requirements,
+            db,
+            packages,
+            installed,
+            &local,
+            &repository_provides,
+            mapper,
+            rootfs_path,
+            policy,
+        )?;
     }
 
     let hooks = compat_arch::read_arch_hooks(arch_path)?;
     let target = Rootfs::prepare(rootfs_path)?;
-    let old = match find_external_upgrade(db, &metadata.pkgname, &metadata.pkgver)? {
+    let old = match find_external_upgrade(db, Ecosystem::Arch, &metadata.pkgname, &metadata.pkgver)?
+    {
         ExternalUpgrade::Fresh => None,
         ExternalUpgrade::AlreadyInstalled => {
             ui::note(&ui::pick(
@@ -1201,6 +1470,19 @@ fn install_arch(
     let staging = Rootfs::prepare(staging_dir.path())?;
     let files = compat_arch::extract_arch_data(arch_path, staging.path())?;
 
+    let (local_provides, warnings) = collect_staging_provides(
+        &staging,
+        Ecosystem::Arch,
+        &metadata.pkgname,
+        metadata_provides,
+    );
+    for warning in warnings {
+        ui::warn(&warning);
+    }
+    if !no_deps {
+        check_needed_closure(&staging, Ecosystem::Arch, &local_provides, db, policy)?;
+    }
+
     let abi_guard = AbiGuard::new(MAX_GLIBC_VERSION)?;
     for file in &files {
         let staged = staging.path().join(file);
@@ -1214,15 +1496,18 @@ fn install_arch(
         abi_guard.check_file(&metadata.pkgname, &relative, &staged)?;
     }
 
+    let provides_for_commit = Some(local_provides.entries());
     finish_external_install(
         db,
         &target,
         &staging,
+        Ecosystem::Arch,
         &metadata.pkgname,
         &metadata.pkgver,
         "arch",
         &files,
         &hooks,
+        provides_for_commit,
         old,
         no_hooks,
     )?;
@@ -1252,6 +1537,7 @@ fn install_arch(
 /// 兼容轨道：解析 .rpm、暂存提取、ABI 校验后发布到目标 Rootfs。
 ///
 /// 本阶段不把 RPM epoch/version/release 和依赖映射进 native 数据库。
+#[allow(clippy::too_many_arguments)]
 fn install_rpm(
     db: &mut LocalDb,
     rpm_path: &Path,
@@ -1259,7 +1545,9 @@ fn install_rpm(
     packages: &[Package],
     installed: &[InstalledPackage],
     mapper: &DependencyMapper,
+    policy: ProviderPolicy,
     no_hooks: bool,
+    no_deps: bool,
 ) -> Result<(), String> {
     let metadata = compat_rpm::parse_rpm_metadata(rpm_path)?;
     let epoch = metadata
@@ -1285,12 +1573,37 @@ fn install_rpm(
         }
     }
 
-    let requirements = metadata.mapped_requirements(mapper)?;
-    preflight_requirements(packages, installed, &requirements)?;
+    provides::backfill_installed_provides(db, rootfs_path)?;
+    let local = ProvidesIndex::from_capabilities(metadata.provided_capabilities()?);
+    if no_deps {
+        note_skip_compat_dependencies();
+    } else {
+        preflight_compat_requirements(
+            &metadata.requirements()?,
+            db,
+            packages,
+            installed,
+            &local,
+            &ProvidesIndex::default(),
+            mapper,
+            rootfs_path,
+            policy,
+        )?;
+    }
 
     let staging_dir = StagingDir::create()?;
     let staging = Rootfs::prepare(staging_dir.path())?;
     let files = compat_rpm::extract_rpm_data(rpm_path, staging.path())?;
+
+    let metadata_provides = metadata.provided_capabilities()?;
+    let (local_provides, warnings) =
+        collect_staging_provides(&staging, Ecosystem::Rpm, &metadata.name, metadata_provides);
+    for warning in warnings {
+        ui::warn(&warning);
+    }
+    if !no_deps {
+        check_needed_closure(&staging, Ecosystem::Rpm, &local_provides, db, policy)?;
+    }
 
     let abi_guard = AbiGuard::new(MAX_GLIBC_VERSION)?;
     for file in &files {
@@ -1301,7 +1614,7 @@ fn install_rpm(
     let hooks = compat_rpm::read_rpm_hooks(rpm_path)?;
     let target = Rootfs::prepare(rootfs_path)?;
     let hook_version = format!("{}{}-{}", epoch, metadata.version, metadata.release);
-    let old = match find_external_upgrade(db, &metadata.name, &hook_version)? {
+    let old = match find_external_upgrade(db, Ecosystem::Rpm, &metadata.name, &hook_version)? {
         ExternalUpgrade::Fresh => None,
         ExternalUpgrade::AlreadyInstalled => {
             ui::note(&ui::pick(
@@ -1317,11 +1630,13 @@ fn install_rpm(
         db,
         &target,
         &staging,
+        Ecosystem::Rpm,
         &metadata.name,
         &hook_version,
         "rpm",
         &files,
         &hooks,
+        Some(local_provides.entries()),
         old,
         no_hooks,
     )?;
@@ -1341,17 +1656,15 @@ fn install_rpm(
         format!("安装文件 ({file_count})"),
         format!("Files installed: {file_count}"),
     ));
-    ui::ok(ui::t(
-        "Compatibility track: recorded in installed_packages/installed_files/installed_hooks; origin [arch]",
-        "兼容轨道：已写入 installed_packages/installed_files 和 installed_hooks；来源 [arch]",
+    ui::ok(&ui::pick(
+        "兼容轨道：已写入 installed_packages/installed_files 和 installed_hooks；来源 [rpm]",
+        "Compatibility track: recorded in installed_packages/installed_files and installed_hooks; origin [rpm]",
     ));
     Ok(())
 }
 
 /// 兼容轨道：解析 .deb、暂存提取、ABI 校验后发布到目标 Rootfs。
-///
-/// 本阶段不把 Debian 版本和复杂依赖映射进 native 数据库，因此不写
-/// installed_packages/installed_files；只完成元数据解析、文件落盘和 ABI 拦截。
+#[allow(clippy::too_many_arguments)]
 fn install_deb(
     db: &mut LocalDb,
     deb_path: &Path,
@@ -1359,7 +1672,9 @@ fn install_deb(
     packages: &[Package],
     installed: &[InstalledPackage],
     mapper: &DependencyMapper,
+    policy: ProviderPolicy,
     no_hooks: bool,
+    no_deps: bool,
 ) -> Result<(), String> {
     let metadata = compat_deb::parse_deb_metadata(deb_path)?;
     ui::phase(&ui::pick(
@@ -1374,12 +1689,41 @@ fn install_deb(
         ),
     ));
 
-    let requirements = metadata.mapped_requirements(mapper)?;
-    preflight_requirements(packages, installed, &requirements)?;
+    provides::backfill_installed_provides(db, rootfs_path)?;
+    let metadata_provides = metadata.provided_capabilities()?;
+    let local = ProvidesIndex::from_capabilities(metadata_provides.clone());
+    if no_deps {
+        note_skip_compat_dependencies();
+    } else {
+        preflight_compat_requirements(
+            &metadata.requirements()?,
+            db,
+            packages,
+            installed,
+            &local,
+            &ProvidesIndex::default(),
+            mapper,
+            rootfs_path,
+            policy,
+        )?;
+    }
 
     let staging_dir = StagingDir::create()?;
     let staging = Rootfs::prepare(staging_dir.path())?;
     let files = compat_deb::extract_deb_data(deb_path, staging.path())?;
+
+    let (local_provides, warnings) = collect_staging_provides(
+        &staging,
+        Ecosystem::Deb,
+        &metadata.package,
+        metadata_provides,
+    );
+    for warning in warnings {
+        ui::warn(&warning);
+    }
+    if !no_deps {
+        check_needed_closure(&staging, Ecosystem::Deb, &local_provides, db, policy)?;
+    }
 
     let abi_guard = AbiGuard::new(MAX_GLIBC_VERSION)?;
     for file in &files {
@@ -1389,7 +1733,8 @@ fn install_deb(
 
     let hooks = compat_deb::read_deb_hooks(deb_path)?;
     let target = Rootfs::prepare(rootfs_path)?;
-    let old = match find_external_upgrade(db, &metadata.package, &metadata.version)? {
+    let old = match find_external_upgrade(db, Ecosystem::Deb, &metadata.package, &metadata.version)?
+    {
         ExternalUpgrade::Fresh => None,
         ExternalUpgrade::AlreadyInstalled => {
             ui::note(&ui::pick(
@@ -1405,11 +1750,13 @@ fn install_deb(
         db,
         &target,
         &staging,
+        Ecosystem::Deb,
         &metadata.package,
         &metadata.version,
         "deb",
         &files,
         &hooks,
+        Some(local_provides.entries()),
         old,
         no_hooks,
     )?;
@@ -1429,9 +1776,9 @@ fn install_deb(
         format!("安装文件 ({file_count})"),
         format!("Files installed: {file_count}"),
     ));
-    ui::ok(ui::t(
-        "Compatibility track: recorded in installed_packages/installed_files/installed_hooks; origin [arch]",
-        "兼容轨道：已写入 installed_packages/installed_files 和 installed_hooks；来源 [arch]",
+    ui::ok(&ui::pick(
+        "兼容轨道：已写入 installed_packages/installed_files 和 installed_hooks；来源 [deb]",
+        "Compatibility track: recorded in installed_packages/installed_files and installed_hooks; origin [deb]",
     ));
     Ok(())
 }
@@ -1465,7 +1812,9 @@ fn install_local_xpkg(
     ));
 
     if installed.iter().any(|package| {
-        package.name == metadata.name && package.version_raw == metadata.version.to_string()
+        package.ecosystem == Ecosystem::Native
+            && package.name == metadata.name
+            && package.version_raw == metadata.version.to_string()
     }) {
         ui::note(&ui::pick(
             format!("{} 已经安装，无需操作", metadata.name),
@@ -1559,6 +1908,53 @@ fn package_archive_path(repo_dir: &Path, package: &SelectedPackage) -> Result<Pa
 }
 
 /// 模拟 `list`：按包名排序列出数据库中的已安装包。
+/// 解析 `remove` 的目标：同名跨生态时必须显式指定 `--origin`。
+fn resolve_remove_target(
+    db: &LocalDb,
+    package_name: &str,
+    origin: Option<Ecosystem>,
+) -> Result<(Ecosystem, String), String> {
+    let mut matches = db
+        .list_installed()?
+        .into_iter()
+        .filter(|package| package.name == package_name)
+        .collect::<Vec<_>>();
+    if let Some(ecosystem) = origin {
+        let Some(package) = matches
+            .iter()
+            .find(|package| package.ecosystem == ecosystem)
+        else {
+            return Err(format!("包 `{ecosystem}:{package_name}` 未安装"));
+        };
+        return Ok((ecosystem, format!("{ecosystem}:{}", package.name)));
+    }
+    match matches.len() {
+        0 => Err(format!("包 `{package_name}` 未安装")),
+        1 => {
+            let package = matches.remove(0);
+            Ok((
+                package.ecosystem,
+                format!("{}:{}", package.ecosystem, package.name),
+            ))
+        }
+        _ => {
+            let candidates = matches
+                .iter()
+                .map(|package| format!("{}:{}", package.ecosystem, package.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(ui::pick(
+                format!(
+                    "包名 `{package_name}` 同时存在于多个生态（{candidates}）；请用 --origin <native|arch|deb|rpm> 指定"
+                ),
+                format!(
+                    "Package name `{package_name}` exists in multiple ecosystems ({candidates}); specify --origin <native|arch|deb|rpm>"
+                ),
+            ))
+        }
+    }
+}
+
 fn list(db: &LocalDb) -> Result<(), String> {
     let installed = db.list_installed()?;
     ui::phase(&ui::pick(
@@ -1569,14 +1965,16 @@ fn list(db: &LocalDb) -> Result<(), String> {
         .iter()
         .map(|package| {
             [
+                package.ecosystem.to_string(),
                 package.name.clone(),
                 package.version_raw.clone(),
                 format!("[{}]", package.origin),
             ]
         })
         .collect::<Vec<_>>();
-    ui::table(
+    ui::table4(
         [
+            ui::t("Ecosystem", "生态"),
             ui::t("Name", "名称"),
             ui::t("Version", "版本"),
             ui::t("Origin", "来源"),
@@ -1655,7 +2053,7 @@ mod tests {
 
         assert!(error.contains("GLIBC_2.45"), "{error}");
         assert!(db.list_installed().unwrap().is_empty());
-        assert!(db.list_files("app").unwrap().is_empty());
+        assert!(db.list_files(Ecosystem::Native, "app").unwrap().is_empty());
         assert!(!rootfs.exists(), "ABI 失败时不应创建目标 Rootfs");
     }
 
@@ -1685,6 +2083,9 @@ mod tests {
             BASE_ELF.len()
         );
         assert_eq!(db.list_installed().unwrap()[0].name, "app");
-        assert_eq!(db.list_files("app").unwrap(), ["lib/libevil.so"]);
+        assert_eq!(
+            db.list_files(Ecosystem::Native, "app").unwrap(),
+            ["lib/libevil.so"]
+        );
     }
 }

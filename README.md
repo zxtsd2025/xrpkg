@@ -10,9 +10,9 @@
 - **Native track**: build LFS-style source recipes into `.xpkg` packages, then sign them for a repository.
 - **Compatibility track**: install upstream `.deb`, `.rpm`, and `.pkg.tar.zst` packages while recording their files and hooks in one local SQLite database.
 
-The project targets **glibc 2.44** on x86_64. The recipes currently checked in are the LFS 12.1 set (glibc 2.39 / Linux 6.7.4); see [Recipes](#recipes) and `PROGRESS.md` → “已知差距”.
+The project targets **glibc 2.44** and **Linux 7.1.8** on x86_64. Stage 34 is updating the checked-in recipes from the LFS 12.1 set (currently glibc 2.39 / Linux 6.7.4) to those versions; see [Recipes](#recipes), `PROGRESS.md` → “阶段 34”, and “已知差距”.
 
-> **Status:** experimental, phase 33-M2F. Native/compat install, Arch sync, concurrent downloads, repository signing, build flows, the phase-32 publishing changes, and the M2B/M2C/M2D/M2E/M2F ecosystem, provides, file-path, version and system-hardening model are covered by tests, but this is not yet a production package manager; a full XFCE/Xorg install on XROS is not yet documented.
+> **Status:** experimental, phase 34 (native baseline update, in progress). The stage 33 compatibility model — `(ecosystem, name)` identity, provides/file dependencies, Debian/RPM/Arch version semantics, repository v2, and the M2F system hardening — is complete and covered by tests. Stage 34 is refreshing the glibc/Linux recipes to the project baseline and rebuilding the repository index. This is not yet a production package manager; a full XFCE/Xorg install on XROS is not yet documented.
 
 ### Highlights
 
@@ -471,7 +471,7 @@ var/             local SQLite state (ignored)
 | `bash` | 5.2.21 |
 | `coreutils` | 9.4 |
 
-> The ABI guard baseline is `GLIBC_2.44`, but the committed glibc recipe builds 2.39. `repo/glibc-2.44.xpkg` was produced outside this recipe set and cannot currently be rebuilt from this tree; see `PROGRESS.md` → “已知差距”.
+> The ABI guard baseline is `GLIBC_2.44`. The currently committed glibc recipe still builds 2.39; stage 34 is updating it to 2.44 and the Linux recipe to 7.1.8. `repo/glibc-2.44.xpkg` was produced outside this recipe set and cannot currently be rebuilt from this tree; see `PROGRESS.md` → “阶段 34” and “已知差距”.
 
 ### Tests
 
@@ -501,7 +501,7 @@ The build sandbox isolates mounts and the filesystem view, but it is not a virtu
 ### Limitations
 
 - Not production-ready.
-- The ABI baseline is `GLIBC_2.44`, but the committed glibc recipe builds 2.39; `repo/glibc-2.44.xpkg` cannot currently be rebuilt from this tree.
+- The ABI baseline is `GLIBC_2.44`; the committed glibc recipe still builds 2.39 while stage 34 updates it to 2.44. `repo/glibc-2.44.xpkg` cannot currently be rebuilt from this tree.
 - LFS glibc/gcc recipes are present and configure-verified; full toolchain builds are long and hardware-dependent.
 - Compat tracks record external packages in the same database with an ecosystem label, but do not rewrite their dependency metadata.
 - `.deb`/`.rpm` payloads support relative symlinks only; absolute targets and `.deb` hardlinks are not installed.
@@ -534,9 +534,9 @@ The build sandbox isolates mounts and the filesystem view, but it is not a virtu
 - **原生轨道**：把 LFS 风格的源码配方构建为 `.xpkg` 包，再为仓库签名。
 - **兼容轨道**：安装上游 `.deb`、`.rpm`、`.pkg.tar.zst`，并把文件与 hooks 统一记录到本地 SQLite 数据库。
 
-当前目标基线为 **glibc 2.44**、x86_64。仓库内已提交的配方仍是 LFS 12.1 那一套（glibc 2.39 / Linux 6.7.4）；见“配方”和 `PROGRESS.md` 的“已知差距”。
+当前目标基线为 **glibc 2.44 + Linux 7.1.8**、x86_64。阶段 34 正在把仓库内 LFS 12.1 配方（当前仍是 glibc 2.39 / Linux 6.7.4）更新到该基线；见“配方”、`PROGRESS.md` 的“阶段 34”和“已知差距”。
 
-> **状态：** 实验性，阶段 33-M2F。原生/兼容安装、Arch 同步、并发下载、仓库签名、构建流程、阶段 32 的兼容发布改动和 M2B/M2C/M2D/M2E/M2F 的生态、provides、文件路径、版本与系统加固模型都有测试覆盖，但还不是生产级包管理器；XROS 上的完整 XFCE/Xorg 安装尚未形成文档。
+> **状态：** 实验性，阶段 34（原生基线更新，进行中）。阶段 33 的兼容轨道模型——`(ecosystem, name)` 身份、provides/文件依赖、Debian/RPM/Arch 版本语义、仓库 v2 与 M2F 系统加固——已完成并有测试覆盖；阶段 34 正在把 glibc/Linux 配方更新到项目基线并重建仓库索引。还不是生产级包管理器；XROS 上的完整 XFCE/Xorg 安装尚未形成文档。
 
 ### 主要特性
 
@@ -957,7 +957,7 @@ var/             本地 SQLite 状态（已忽略）
 | `bash` | 5.2.21 |
 | `coreutils` | 9.4 |
 
-> ABI 守门基线是 `GLIBC_2.44`，但仓库内已提交的 glibc 配方构建的是 2.39。`repo/glibc-2.44.xpkg` 不是由这套配方产出的，当前无法从本仓库重建；见 `PROGRESS.md` 的“已知差距”。
+> ABI 守门基线是 `GLIBC_2.44`。当前仓库内的 glibc 配方仍构建 2.39，阶段 34 正在将其更新到 2.44、Linux 配方更新到 7.1.8。`repo/glibc-2.44.xpkg` 不是由这套配方产出的，当前无法从本仓库重建；见 `PROGRESS.md` 的“阶段 34”和“已知差距”。
 
 ### 测试
 
@@ -987,7 +987,7 @@ cargo fmt --check
 ### 限制
 
 - 尚未达到生产级。
-- ABI 基线是 `GLIBC_2.44`，但仓库内已提交的 glibc 配方构建的是 2.39；`repo/glibc-2.44.xpkg` 当前无法从本仓库重建。
+- ABI 基线是 `GLIBC_2.44`；仓库内已提交的 glibc 配方仍构建 2.39，阶段 34 正在更新到 2.44。`repo/glibc-2.44.xpkg` 当前无法从本仓库重建。
 - LFS glibc/gcc 配方已包含并验证 configure；完整工具链构建耗时长且依赖硬件。
 - 兼容轨道会把外部包连同生态标签记录到同一个数据库，但不会重写其依赖元数据。
 - `.deb`/`.rpm` 只支持相对符号链接；绝对目标和 `.deb` 硬链接尚未安装。
